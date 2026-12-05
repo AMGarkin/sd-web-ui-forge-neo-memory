@@ -1,0 +1,5 @@
+PROJECT_BRIEF.md
+tests/*
+__pycache__/
+*.py[cod]
+/assets/

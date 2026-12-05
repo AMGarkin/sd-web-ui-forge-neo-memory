@@ -1,0 +1,79 @@
+import inspect
+import logging
+import os
+from contextvars import ContextVar
+from functools import wraps
+from pathlib import Path
+from types import SimpleNamespace
+
+from .compatibility import POLICY_HOOKS, PREAD_HOOKS, supports
+
+LOG = logging.getLogger("Forge Neo Memory")
+SAFETENSORS_SUFFIXES = (".safetensors", ".sft")
+PREAD = ContextVar("forge_memory_pread", default=False)
+
+
+def install_pread(utils, explicit):
+    """Install the pread override if Safetensors exposes backend selection."""
+    safetensors = getattr(utils, "safetensors", None)
+    safe_open = getattr(safetensors, "safe_open", None)
+    try:
+        supported = "backend" in inspect.signature(safe_open).parameters
+    except (TypeError, ValueError):
+        supported = False
+    if not supported:
+        return False
+
+    @wraps(safe_open)
+    def open_weights(filename, *args, **kwargs):
+        """Select pread for Safetensors reads requested by the flag or load policy."""
+        if (explicit or PREAD.get()) and os.fsdecode(filename).lower().endswith(SAFETENSORS_SUFFIXES):
+            kwargs["backend"] = "pread"
+        return safe_open(filename, *args, **kwargs)
+
+    # Keep Forge's validation, error translation, device handling and metadata path.
+    utils.safetensors = SimpleNamespace(**vars(safetensors))
+    utils.safetensors.safe_open = open_weights
+    return True
+
+
+def install():
+    """Install the enabled memory hooks once after checking Forge compatibility."""
+    from backend.args import args
+    from modules.shared_cmd_options import cmd_opts
+
+    mode = cmd_opts.forge_memory_mode
+    explicit = cmd_opts.safetensors_pread
+    if explicit and (args.disable_mmap or mode == "off"):
+        raise SystemExit("Forge Neo Memory: --safetensors-pread conflicts with --disable-mmap or mode off.")
+    if mode == "off":
+        return
+
+    from backend import loader, utils
+    from backend.logging import setup_logger
+    from modules import sd_models
+
+    if getattr(loader, "_forge_memory_installed", False):
+        return
+    setup_logger(LOG)
+
+    root = Path(loader.__file__).resolve().parents[1]
+    native_pread = hasattr(args, "safetensors_pread")
+    can_pread = False
+    if native_pread:
+        if explicit:
+            LOG.info("Using Forge's native Safetensors pread option.")
+    elif not args.disable_mmap and (explicit or mode == "auto") and supports(root, "Safetensors pread", PREAD_HOOKS):
+        can_pread = install_pread(utils, explicit)
+    if explicit and not (native_pread or can_pread):
+        LOG.warning("--safetensors-pread is unavailable. Using Forge's default Safetensors backend.")
+        explicit = False
+
+    original = getattr(loader, "forge_loader", None)
+    if not callable(original) or getattr(sd_models, "forge_loader", None) is not original:
+        LOG.warning("Forge's model reload no longer uses the expected loader. Using Forge's standard loader.")
+    elif supports(root, "Memory policy", POLICY_HOOKS):
+        from .policy import install_policy
+
+        install_policy(root, loader, sd_models, args, mode, can_pread, explicit)
+    loader._forge_memory_installed = True
