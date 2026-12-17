@@ -15,3 +15,7 @@ See the [documentation](DOCUMENTATION.md) for supported revisions, startup optio
 ## Uninstall
 
 Stop Forge Neo, remove this extension's startup flags, and delete the `extensions/sd-webui-forge-neo-memory` folder. Start Forge Neo again. To temporarily disable the extension, remove its startup flags, uncheck it in **Extensions → Installed**, then apply and restart Forge Neo.
+
+## Tests
+
+From the extension directory, run `python -B -m unittest discover -s tests -p "test_*.py"` with Forge Neo's Python environment. The streaming test uses CUDA when available. The other tests run without a GPU or downloaded checkpoints.

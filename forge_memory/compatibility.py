@@ -146,7 +146,7 @@ DISK_HOOKS = (
     ),
     (
         "backend/patcher/base.py",
-        "LowVramPatch ModelPatcher._load_list ModelPatcher.model_size",
-        "063e8e70a21ab65dc487fcc47cd86a03370e7cd909ccd83fc25f01517cd0218d",
+        "LowVramPatch ModelPatcher._load_list ModelPatcher.model_size ModelPatcher.clone",
+        "c36e92138c48aa09ace2204e962cf0a4d2977fe6849fac6d571527de1e7fad7c",
     ),
 )

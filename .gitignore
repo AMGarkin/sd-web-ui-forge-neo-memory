@@ -1,5 +1,6 @@
 PROJECT_BRIEF.md
 tests/*
+!tests/test_*.py
 __pycache__/
 *.py[cod]
 /assets/

@@ -87,7 +87,7 @@ def install_policy(root, loader, sd_models, args, mode, can_pread, explicit):
     from . import staging
 
     memory = loader.memory_management
-    staged = staging.install(root, loader, args, mode in ("auto", "disk")) if mode != "standard" and not args.disable_mmap else None
+    staged = staging.install(root, loader, args, mode in ("auto", "disk")) if not args.disable_mmap else None
     original = loader.forge_loader
 
     @wraps(original)
@@ -130,8 +130,6 @@ def install_policy(root, loader, sd_models, args, mode, can_pread, explicit):
                 reason = "explicit startup selection"
             if candidate is None:
                 reason += "; staging is unavailable for this model or configuration"
-        elif mode == "standard":
-            reason = "explicit standard mode"
         elif budget is None:
             reason = "memory budget is unavailable"
 
@@ -166,7 +164,7 @@ def install_policy(root, loader, sd_models, args, mode, can_pread, explicit):
         try:
             return original(checkpoint, additional_state_dicts=additional_state_dicts)
         except Exception as error:
-            if mode != "auto" or not staged or not allocation_error(error, torch):
+            if mode != "auto" or not staged or candidate is not None or not allocation_error(error, torch):
                 raise
             error.__traceback__ = None
             failure = error

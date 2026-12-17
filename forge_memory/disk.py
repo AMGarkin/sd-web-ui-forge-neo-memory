@@ -22,6 +22,7 @@ class DiskWeights:
         self.seconds = 0.0
         self.bytes_read = 0
         self.max_layer_bytes = 0
+        self.resident_bytes = 0
 
     def materialize(self, slot, device):
         """Read a weight into device memory through the reusable pinned CPU buffer.
@@ -50,10 +51,12 @@ class DiskWeights:
 
     def close(self):
         """Close weight files, release the pinned buffer, and report read totals."""
-        self.stack.close()
-        self.files.clear()
-        self.buffer = None
-        self.patcher = None
+        try:
+            self.stack.close()
+        finally:
+            self.files.clear()
+            self.buffer = None
+            self.patcher = None
         if self.bytes_read:
             LOG.info(
                 "Disk mode read %.2f GiB in %.2f seconds of file reads with a %d MiB pinned buffer.",
@@ -81,6 +84,7 @@ def install_disk(patcher):
         slots_by_module.setdefault(slot.module, {})[slot.name] = slot
 
     streamed = set()
+    streamed_bytes = 0
     for name, module in patcher.model.named_modules():
         slots = slots_by_module.get(module, {})
         if (
@@ -93,17 +97,23 @@ def install_disk(patcher):
         ):
             install_linear(module, name, slots, disk, LowVramPatch)
             streamed.add(module)
-            disk.max_layer_bytes = max(disk.max_layer_bytes, sum(slot.source.size for slot in slots.values()))
+            # Earlier parameters stay live while a cast holds both representations.
+            live = 0
+            for slot in slots.values():
+                source = slot.source
+                live += source.size // source.dtype.itemsize * slot.dtype.itemsize
+                temporary = source.size if source.dtype != slot.dtype else 0
+                disk.max_layer_bytes = max(disk.max_layer_bytes, live + temporary)
+            streamed_bytes += live
 
     if not streamed:
         LOG.info("No eligible diffusion weights for disk mode. Using staged loading.")
         return
+    # Clones inherit model_size(), so subtract only once. Forge treats size=0
+    # as uncached, including for a model whose weights are entirely streamed.
+    disk.resident_bytes = max(0, patcher.model_size() - streamed_bytes)
     stage.disk = disk
     stage.streamed = streamed
-    stage.streamed_bytes = sum(
-        slot.source.size // slot.source.dtype.itemsize * slot.dtype.itemsize
-        for slot in stage.slots if slot.module in streamed
-    )
     if getattr(ModelPatcher, "_forge_memory_disk", False):
         return
 
@@ -122,11 +132,10 @@ def install_disk(patcher):
     @wraps(original_size)
     def model_size(self):
         """Report Forge's model size estimate minus the streamed weights."""
-        size = original_size(self)
         component = getattr(self.model, "_forge_memory_stage", None)
         if component is not None and component.disk is not None:
-            return size - component.streamed_bytes
-        return size
+            return component.disk.resident_bytes
+        return original_size(self)
 
     ModelPatcher._load_list = load_list
     ModelPatcher.model_size = model_size
@@ -137,6 +146,7 @@ def install_linear(module, name, slots, disk, patch_type):
     """Hook a linear layer so its checkpoint weights are loaded during forward."""
     original_forward = module.forward
     original_apply = module._apply
+    parameters = tuple((slot, f"{name}.{key}" if name else key, f"{key}_function") for key, slot in slots.items())
 
     @wraps(original_apply)
     def apply(function, recurse=True):
@@ -159,14 +169,12 @@ def install_linear(module, name, slots, disk, patch_type):
         original_functions = module.weight_function, module.bias_function
         try:
             module.parameters_manual_cast = True
-            for key, slot in slots.items():
+            for slot, full_key, attribute in parameters:
                 slot.put(disk.materialize(slot, x.device))
-                full_key = f"{name}.{key}"
-                functions = []
+                functions = patcher.weight_wrapper_patches.get(full_key, ())
                 if full_key in patcher.patches:
-                    functions.append(patch_type(full_key, patcher.patches))
-                functions.extend(patcher.weight_wrapper_patches.get(full_key, ()))
-                setattr(module, f"{key}_function", functions)
+                    functions = (patch_type(full_key, patcher.patches), *functions)
+                setattr(module, attribute, functions)
             return original_forward(x)
         finally:
             module.parameters_manual_cast = old_manual

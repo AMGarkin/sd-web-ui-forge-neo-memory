@@ -69,6 +69,10 @@ def install():
         LOG.warning("--safetensors-pread is unavailable. Using Forge's default Safetensors backend.")
         explicit = False
 
+    if mode == "standard":
+        loader._forge_memory_installed = True
+        return
+
     original = getattr(loader, "forge_loader", None)
     if not callable(original) or getattr(sd_models, "forge_loader", None) is not original:
         LOG.warning("Forge's model reload no longer uses the expected loader. Using Forge's standard loader.")

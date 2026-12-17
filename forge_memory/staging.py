@@ -402,12 +402,65 @@ class Build:
             self.components[model] = records
 
 
+def bind_components(objects, build):
+    """Match every deferred slot to exactly one Forge component."""
+    components = (
+        ("diffusion model", objects.unet),
+        ("text encoder", getattr(objects.clip, "patcher", None)),
+        ("VAE", getattr(objects.vae, "patcher", None)),
+        ("vision encoder", getattr(getattr(objects, "clipvision", None), "patcher", None)),
+    )
+    assigned = set()
+    stages = []
+    for name, patcher in components:
+        if patcher is None:
+            continue
+        modules = set(patcher.model.modules())
+        owned = modules & build.components.keys()
+        records = [record for module in owned for record in build.components[module]]
+        expected = {(module, key, parameter): source.shape for module, key, parameter, source in records}
+        placeholders = {
+            (module, key, parameter): tuple(value.shape)
+            for module in modules
+            for parameter, table in ((True, module._parameters), (False, module._buffers))
+            for key, value in table.items()
+            if value is not None and value.is_meta
+        }
+        if placeholders != expected:
+            raise UnsupportedStage(f"Forge changed the deferred {name} layout")
+        if records:
+            if owned & assigned:
+                raise UnsupportedStage("model components share staged weights")
+            assigned.update(owned)
+            stages.append(Stage(name, patcher, records))
+    if not stages or assigned != build.components.keys():
+        raise UnsupportedStage("Forge did not expose a patcher for every deferred component")
+    return stages
+
+
+def file_versions(checkpoint, additional, files):
+    """Use inspected versions for deferred weights and current versions for eager files."""
+    return {
+        path: next(iter(files[path].entries.values())).version if path in files else version(path.stat())
+        for path in (Path(value).absolute() for value in (checkpoint, *(additional or ())))
+    }
+
+
+def files_changed(files):
+    """A missing backing file also invalidates the reload cache."""
+    try:
+        return any(version(path.stat()) != stamp for path, stamp in files.items())
+    except FileNotFoundError:
+        return True
+
+
 class Staging:
     def __init__(self, memory, disk_supported=False):
         """Track active and retained components alongside Forge's memory manager."""
         self.memory = memory
         self.disk_supported = disk_supported
         self.active = []
+        self.failed_releases = set()
         self.retained = set()
         self.lock = RLock()
 
@@ -454,37 +507,7 @@ class Staging:
             objects = getattr(model, "forge_objects", None)
             if objects is None:
                 raise UnsupportedStage("the Forge model does not expose component patchers")
-            components = (
-                ("diffusion model", objects.unet),
-                ("text encoder", getattr(objects.clip, "patcher", None)),
-                ("VAE", getattr(objects.vae, "patcher", None)),
-                ("vision encoder", getattr(getattr(objects, "clipvision", None), "patcher", None)),
-            )
-            assigned = set()
-            stages = []
-            for name, patcher in components:
-                if patcher is None:
-                    continue
-                modules = set(patcher.model.modules())
-                owned = modules & build.components.keys()
-                records = [record for module in owned for record in build.components[module]]
-                expected = {(module, key, parameter): source.shape for module, key, parameter, source in records}
-                placeholders = {
-                    (module, key, parameter): tuple(value.shape)
-                    for module in modules
-                    for parameter, table in ((True, module._parameters), (False, module._buffers))
-                    for key, value in table.items()
-                    if value is not None and value.is_meta
-                }
-                if placeholders != expected:
-                    raise UnsupportedStage(f"Forge changed the deferred {name} layout")
-                if records:
-                    if owned & assigned:
-                        raise UnsupportedStage("model components share staged weights")
-                    assigned.update(owned)
-                    stages.append(Stage(name, patcher, records))
-            if not stages or assigned != build.components.keys():
-                raise UnsupportedStage("Forge did not expose a patcher for every deferred component")
+            stages = bind_components(objects, build)
             LOG.info("Deferred Forge components: %s.", ", ".join(stage.name for stage in stages))
             if disk and self.component(objects.unet) is not None:
                 from .disk import install_disk
@@ -501,10 +524,7 @@ class Staging:
                 function = getattr(model, name, None)
                 if function is not None:
                     setattr(model, name, self.wrap_conditioning(function, model))
-            model._forge_memory_versions = {
-                path: next(iter(files[path].entries.values())).version if path in files else version(path.stat())
-                for path in (Path(value).absolute() for value in (checkpoint, *(additional or ())))
-            }
+            model._forge_memory_versions = file_versions(checkpoint, additional, files)
             return model
         finally:
             BUILD.reset(token)
@@ -521,16 +541,14 @@ class Staging:
         """
         pending = list(dict.fromkeys(self.component(patcher) for patcher in patchers))
         keep = set(pending) | self.retained
-        for component in self.active[:]:
-            if component not in keep:
-                self.release_component(component)
+        self.release(keep - self.failed_releases)
         try:
             for component in pending:
                 if component is not None and component not in self.active:
                     self.active.append(component)
                     component.fill()
         except BaseException:
-            self.release()
+            self.release(suppress_errors=True)
             raise
 
     @contextmanager
@@ -564,10 +582,34 @@ class Staging:
                     return function(*args, **kwargs)
         return conditioning
 
-    def release(self):
-        """Release every active stage."""
+    @contextmanager
+    def release_after(self, keep=()):
+        """Preserve the generation error if cleanup also fails."""
+        try:
+            yield
+        except BaseException:
+            self.release(keep, suppress_errors=True)
+            raise
+        else:
+            self.release(keep)
+
+    def release(self, keep=(), suppress_errors=False):
+        """Try every requested stage and report the first cleanup failure."""
+        failure = None
         for stage in self.active[:]:
-            self.release_component(stage)
+            if stage in keep:
+                continue
+            try:
+                self.release_component(stage)
+            except BaseException as error:
+                if stage in self.active:
+                    self.failed_releases.add(stage)
+                if suppress_errors or failure is not None:
+                    LOG.exception("Failed to release %s", stage.name)
+                else:
+                    failure = error
+        if failure is not None:
+            raise failure
 
     def release_component(self, stage):
         """Synchronize devices, unload the component from Forge, and evict its weights.
@@ -575,17 +617,28 @@ class Staging:
         Clear cached allocations after removing the stage from the active list.
         """
         started = perf_counter()
-        for device in stage.devices:
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            elif device.type == "xpu":
-                torch.xpu.synchronize(device)
-        for item in self.memory.current_loaded_models[:]:
-            if item.model is not None and item.model.model is stage.model:
-                item.model_unload()
-                self.memory.current_loaded_models.remove(item)
+        try:
+            for device in stage.devices:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                elif device.type == "xpu":
+                    torch.xpu.synchronize(device)
+            for item in self.memory.current_loaded_models[:]:
+                if item.model is not None and item.model.model is stage.model:
+                    item.model_unload()
+                    self.memory.current_loaded_models.remove(item)
+        except BaseException:
+            # Leave failed unloads active for retry. Replacing live device
+            # parameters with meta tensors would invalidate Forge's model.
+            if stage.disk:
+                try:
+                    stage.disk.close()
+                except BaseException:
+                    LOG.exception("Failed to close %s weight files", stage.name)
+            raise
         stage.evict()
         self.active.remove(stage)
+        self.failed_releases.discard(stage)
         gc.collect()
         self.memory.soft_empty_cache(force=True)
         if any(device.type in {"cuda", "xpu"} for device in stage.devices):
@@ -665,7 +718,7 @@ def install(root, loader, args, enable_disk):
             build.defer = False
 
     @wraps(real_load)
-    def load_models(models, *args, **kwargs):
+    def load_models(models, memory_required=0, force_patch_weights=False, minimum_memory_required=None, force_full_load=False):
         """Prepare weights for requested models and their dependent patchers.
 
         Set the active disk patchers and account for temporary streamed layer
@@ -682,14 +735,16 @@ def install(root, loader, args, enable_disk):
                 if component is not None and component.disk is not None:
                     component.disk.patcher = patcher
                     streamed_bytes += component.disk.max_layer_bytes
-            if streamed_bytes and not args:
-                kwargs["memory_required"] = kwargs.get("memory_required", 0) + streamed_bytes
-                if kwargs.get("minimum_memory_required") is not None:
-                    kwargs["minimum_memory_required"] += streamed_bytes
+            if minimum_memory_required is not None:
+                minimum_memory_required += streamed_bytes
             try:
-                return real_load(models, *args, **kwargs)
+                return real_load(
+                    models, memory_required=memory_required + streamed_bytes,
+                    force_patch_weights=force_patch_weights, minimum_memory_required=minimum_memory_required,
+                    force_full_load=force_full_load,
+                )
             except BaseException:
-                stage.release()
+                stage.release(suppress_errors=True)
                 raise
 
     @wraps(real_preview)
@@ -697,22 +752,14 @@ def install(root, loader, args, enable_disk):
         """Preserve active stages during preview and release any loaded for it."""
         with stage.lock:
             active = stage.active[:]
-            with stage.retain(active):
-                try:
-                    return real_preview(*args, **kwargs)
-                finally:
-                    for component in stage.active[:]:
-                        if component not in active:
-                            stage.release_component(component)
+            with stage.retain(active), stage.release_after(active):
+                return real_preview(*args, **kwargs)
 
     @wraps(real_process)
     def process(*args, **kwargs):
         """Serialize image processing with stage changes and always release weights."""
-        with stage.lock:
-            try:
-                return real_process(*args, **kwargs)
-            finally:
-                stage.release()
+        with stage.lock, stage.release_after():
+            return real_process(*args, **kwargs)
 
     @wraps(real_reload)
     def reload_model():
@@ -720,11 +767,7 @@ def install(root, loader, args, enable_disk):
         with stage.lock:
             model = sd_models.model_data.sd_model
             files = getattr(model, "_forge_memory_versions", {})
-            try:
-                changed = any(version(path.stat()) != stamp for path, stamp in files.items())
-            except FileNotFoundError:
-                changed = True
-            if changed:
+            if files_changed(files):
                 LOG.info("A staged model file changed. Reloading its weights.")
                 stage.release()
                 sd_models.model_data.forge_hash = ""

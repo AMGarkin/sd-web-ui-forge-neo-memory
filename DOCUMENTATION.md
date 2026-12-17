@@ -39,7 +39,32 @@ Refiner jobs on a staged base model use Forge's full checkpoint reload so the re
 
 ## Validation
 
-The generalized loader was tested with FLUX.2 Klein 9B in staged and disk modes, and with MOSS Image in disk mode using its BF16 diffusion weights and a W4A8 text encoder. MOSS Image matched the standard loader's pixels. A locally converted FP16 copy of the MOSS diffusion checkpoint also completed generation in disk mode. Tests cover eligibility for bundled files and groups of components that need to stay active together.
+### MOSS Image on Forge Neo
+
+On 17 December 2026, all six loading modes produced identical pixels. **Auto selected staging** and finished in 20.61 seconds. **Disk used the least process RAM**, peaking at 5.74 GiB. Compared with Off, that was a 72% reduction in peak process RAM for 1.43 seconds of additional load and generation time. Disk streamed 75.70 GiB of weights across eight sampling steps.
+
+The test ran on Windows with Forge Neo `69db0b8`, a GeForce RTX 4060 (8 GB VRAM), and 32 GB RAM. It used MOSS Image SFT BF16, the Qwen3.5 9B W4A8 GPTQ text encoder, and the full FLUX.2 VAE. Each run generated one 512 × 512 image with the prompt “A yellow lighthouse above a rocky coast at dawn”, seed 1701, eight Euler steps, the Simple scheduler, CFG 1, PyTorch attention, and a 2 GiB VRAM reserve.
+
+| Loading mode | Peak process working set | Peak system commit | Peak device-wide GPU use | Load | Conditioning | Sampling | Decode | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Off (stock Forge) | 20.65 GiB | 53.19 GiB | 6.38 GiB | 1.77 s | 4.66 s | 18.24 s | 0.31 s | 24.99 s |
+| Standard | 19.76 GiB | 52.82 GiB | 5.91 GiB | 2.10 s | 7.01 s | 15.56 s | 0.47 s | 25.15 s |
+| Standard with pread | 17.64 GiB | 44.95 GiB | 6.49 GiB | 9.02 s | 2.79 s | 8.94 s | 0.39 s | 21.15 s |
+| Auto (selected staging) | 11.16 GiB | 42.41 GiB | 5.91 GiB | 1.32 s | 4.07 s | 13.00 s | 1.97 s | 20.61 s |
+| Staged | 11.42 GiB | 42.98 GiB | 5.91 GiB | 1.45 s | 4.71 s | 13.15 s | 1.96 s | 21.54 s |
+| Disk | 5.74 GiB | 35.66 GiB | 5.91 GiB | 1.53 s | 3.84 s | 20.18 s | 0.62 s | 26.42 s |
+
+Each mode ran once in a fresh process with the Windows file cache available at the time. Cache state and background activity can affect the timings. Total includes model loading and the entire generation request, including work outside the listed phases. Memory was sampled every 250 ms. The working set measures RAM resident in the Forge process. System commit and GPU use include other applications.
+
+#### Recovery and workflow checks
+
+Both recovery tests forced Auto to start with standard loading. After Forge read the diffusion checkpoint, a temporary CUDA memory limit on the benchmark process caused a real 256 MiB allocation to fail. A separate run injected a Python `MemoryError` at the same point to simulate host memory exhaustion. In each case, Forge cleaned up, retried once with staging, and reproduced the baseline image. A second generation in the same process after the CUDA failure also matched. These tests cover failures during model loading.
+
+In separate Disk runs, applying a LoRA changed the image. Cancellation released the staged weights, and the next plain generation matched the original plain image. Image-to-image generation, reference-image conditioning, a 640 × 640 high-resolution pass, and switching to the INT8 ConvRot refiner also completed successfully. An earlier Disk run used a locally converted FP16 copy of the MOSS diffusion checkpoint.
+
+### Earlier FLUX.2 Klein 9B comparison
+
+The FLUX.2 and ComfyUI results below come from earlier runs with different models and software revisions. Compare loading modes within each benchmark.
 
 On a clean checkout at `223b937b`, Forge selected BF16 for the Qwen3 8B text encoder without a precision flag. Both staged modes reproduced the pixel hash from the earlier comparison. The extension's pread option also passed startup and Safetensors read checks.
 
