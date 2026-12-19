@@ -69,15 +69,27 @@ def install():
         LOG.warning("--safetensors-pread is unavailable. Using Forge's default Safetensors backend.")
         explicit = False
 
-    if mode == "standard":
-        loader._forge_memory_installed = True
-        return
+    staged = None
+    policy = False
+    if mode != "standard":
+        original = getattr(loader, "forge_loader", None)
+        if not callable(original) or getattr(sd_models, "forge_loader", None) is not original:
+            LOG.warning("Forge's model reload no longer uses the expected loader. Using Forge's standard loader.")
+        elif supports(root, "Memory policy", POLICY_HOOKS):
+            from .policy import install_policy
 
-    original = getattr(loader, "forge_loader", None)
-    if not callable(original) or getattr(sd_models, "forge_loader", None) is not original:
-        LOG.warning("Forge's model reload no longer uses the expected loader. Using Forge's standard loader.")
-    elif supports(root, "Memory policy", POLICY_HOOKS):
-        from .policy import install_policy
-
-        install_policy(root, loader, sd_models, args, mode, can_pread, explicit)
+            staged = install_policy(root, loader, sd_models, args, mode, can_pread, explicit)
+            policy = True
     loader._forge_memory_installed = True
+    pread = "native" if native_pread else "enabled" if explicit else "available" if can_pread else "off"
+    LOG.info(
+        "Mode=%s | policy=%s | pread=%s | staging=%s | disk=%s | RAM cache=%s | encoder sharing=%s | CUDA prefetch=%s",
+        mode, status(policy), pread, status(staged), status(staged and staged.disk_supported),
+        status(staged and staged.cache_enabled), status(staged and staged.conditioning_supported),
+        status(staged and staged.prefetch_supported),
+    )
+
+
+def status(available):
+    """Report startup eligibility without promising use on a specific checkpoint."""
+    return "available" if available else "off"

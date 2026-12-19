@@ -10,6 +10,49 @@ from safetensors.torch import save_file
 
 import forge_memory
 from forge_memory import disk, staging
+from forge_memory.prefetch import Prefetch
+
+
+class TransferTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_prefetch_order_and_fallback(self):
+        """Check predictions, branch changes, independent copies and low-memory fallback."""
+        device = torch.device("cuda", torch.cuda.current_device())
+        slots = []
+        for value in (1, 2, 3):
+            weight = torch.nn.Parameter(torch.full((1024, 512), value, dtype=torch.float16, pin_memory=True),
+                                        requires_grad=False)
+            slots.append(NS(parameter=True, name="weight", module=NS(
+                _parameters={"weight": weight}, parameters_manual_cast=True, weight_function=[]
+            )))
+        a, b, c = [slot.module._parameters["weight"] for slot in slots]
+        stage = NS(slots=slots, model=NS(model_offload_buffer_memory=4 * 1024**2))
+        prefetch = Prefetch(stage, device, NS)
+        self.addCleanup(prefetch.close)
+        for weight in (a, b, a):
+            self.assertIsNone(prefetch.take(weight, None, device))
+        self.assertIsNone(prefetch.take(b, torch.float32, device))
+        result = prefetch.take(b, None, device)
+        self.assertTrue(torch.equal(result.cpu(), b))
+        result.zero_()
+        self.assertTrue((b == 2).all())
+        self.assertIsNone(prefetch.take(c, None, device))
+        self.assertEqual(prefetch.hits, 1)
+        pointers = [t.data_ptr() for t in prefetch.buffers]
+        self.assertEqual(len(pointers), 2)
+        for weight in (a, b, c) * 4:
+            result = prefetch.take(weight, None, device)
+            if result is not None:
+                self.assertTrue(torch.equal(result.cpu(), weight))
+        self.assertEqual([t.data_ptr() for t in prefetch.buffers], pointers)
+        prefetch.close()
+        self.assertFalse(prefetch.buffers)
+        retry = Prefetch(stage, device, NS)
+        self.addCleanup(retry.close)
+        with patch("torch.empty", side_effect=torch.OutOfMemoryError):
+            for weight in (a, b, a):
+                self.assertIsNone(retry.take(weight, None, device))
+        self.assertFalse(retry.weights)
 
 
 class Patcher:
@@ -224,6 +267,8 @@ class DiskTests(unittest.TestCase):
         manager = staging.Staging(memory)
         other = Mock(devices=set())
         manager.active = [stage, other]
+        manager.prefetch = Mock()
+        manager.prefetch.close.side_effect = RuntimeError("prefetch")
         stage.disk.buffer = object()
         handle = stage.disk.stack.enter_context(stage.slots[0].source.path.open("rb"))
         with patch("torch.cuda.synchronize"), self.assertLogs("Forge Neo Memory", level="ERROR"):
@@ -257,5 +302,22 @@ class DiskTests(unittest.TestCase):
                    "backend.logging": NS(setup_logger=Mock()), "modules": NS(sd_models=NS()),
                    "modules.shared_cmd_options": NS(cmd_opts=NS(forge_memory_mode="standard", safetensors_pread=False))}
         with patch.dict(sys.modules, modules), patch("forge_memory.supports") as supports:
-            forge_memory.install()
+            with self.assertLogs("Forge Neo Memory", "INFO") as logs:
+                forge_memory.install()
             supports.assert_not_called()
+            self.assertIn("Mode=standard | policy=off", logs.output[0])
+            self.assertIn("CUDA prefetch=off", logs.output[0])
+
+    def test_optional_hook_fallback(self):
+        """Leave Forge conditioning untouched when only encoder sharing is incompatible."""
+        modules = Mock()
+        modules.processing.forge_model_reload = modules.sd_models.forge_model_reload
+        job = modules.processing.StableDiffusionProcessing
+        setup = job.setup_conds
+        with patch.dict(sys.modules, {"modules": modules}), patch.object(
+            staging, "supports", side_effect=lambda root, feature, hooks: feature != "Encoder sharing"
+        ):
+            stage = staging.install(None, Mock(), NS(gpu_only=False), True)
+        self.assertIs(job.setup_conds, setup)
+        self.assertTrue(stage.disk_supported)
+        self.assertFalse(stage.conditioning_supported)

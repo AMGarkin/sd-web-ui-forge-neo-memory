@@ -87,7 +87,9 @@ def install_policy(root, loader, sd_models, args, mode, can_pread, explicit):
     from . import staging
 
     memory = loader.memory_management
-    staged = staging.install(root, loader, args, mode in ("auto", "disk")) if not args.disable_mmap else None
+    staged = None
+    if not args.disable_mmap:
+        staged = staging.install(root, loader, args, mode in ("auto", "disk"), enable_prefetch=mode == "auto")
     if staged:
         staged.cache_enabled = mode == "auto"
     original = loader.forge_loader
@@ -187,3 +189,4 @@ def install_policy(root, loader, sd_models, args, mode, can_pread, explicit):
 
     loader.forge_loader = load_model
     sd_models.forge_loader = load_model
+    return staged

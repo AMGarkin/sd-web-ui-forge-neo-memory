@@ -1,0 +1,38 @@
+name: Forge Neo compatibility
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Run compatibility regression tests
+        run: python -m unittest discover -s tests -p test_compatibility.py
+      - uses: actions/checkout@v4
+        with:
+          repository: Haoming02/sd-webui-forge-classic
+          ref: neo
+          path: tests/forge-upstream
+          sparse-checkout: |
+            backend
+            modules
+          persist-credentials: false
+      - name: Check upstream definitions without importing Forge
+        run: |
+          git -C tests/forge-upstream rev-parse HEAD
+          python -m forge_memory.check_compatibility tests/forge-upstream

@@ -4,6 +4,20 @@
 
 The extension targets the public Forge Neo `neo` branch. It checks the Python definitions it depends on at startup. Updates elsewhere in those files, formatting changes, comments, and docstring edits leave the hooks available. If a checked definition changes, the console identifies the affected feature and hook. A change to a disk streaming hook falls back to staging. A change to a required staging hook leaves Forge's standard loader available. Updates to private Forge internals used by the extension may still require an extension update. [Forge Neo revision `69db0b8`](https://github.com/Haoming02/sd-webui-forge-classic/commit/69db0b8f9409f5a62e85d7e324d38e6cfcb87c74)
 
+### Startup diagnostics
+
+The startup log lists the selected mode and the availability of the memory policy, Safetensors pread, staging, disk streaming, RAM cache, encoder sharing and CUDA prefetch. **Available** means the feature passed its startup checks. Actual use depends on the checkpoint, memory budget and request. **Off** covers incompatible hooks and disabled options. Look for an earlier warning naming the changed file and definitions. Mode `off` skips installation and diagnostics.
+
+Encoder sharing has a separate check for `setup_conds`. If it fails, Forge handles conditioning normally. A change to `get_weight_and_bias` affects disk streaming alone. A change to `weights_manual_cast` affects both disk streaming and prefetch. All three optimizations require working staging hooks.
+
+### Checking a Forge update
+
+Run `python -m forge_memory.check_compatibility <forge-root>` from the extension directory with Python 3.13. The checker reads the source without importing Forge, reports all incompatible groups and exits with a nonzero status on failure. It checks each group independently, even when a prerequisite fails. It does not validate GPU behavior, installed packages or third-party modifications at runtime.
+
+The **Forge Neo compatibility** GitHub Actions workflow checks the upstream `neo` branch on pushes, pull requests, manual runs and daily at 05:23 UTC. The log includes the upstream commit. A failed check calls for reviewing the changed definitions before accepting new fingerprints.
+
+### Forge and Safetensors support
+
 Revision `223b937b` provides native BF16 text encoder selection. The `--safetensors-pread` option requires a Safetensors version with pread support when provided by the extension. Validation used Safetensors 0.8.0. When pread is unavailable, the extension logs a warning and Forge uses its default backend. [Forge Neo revision `223b937b`](https://github.com/Haoming02/sd-webui-forge-classic/commit/223b937b0d90a31d9c09e36dfa5e763610934631)
 
 Staging uses the components identified by Forge's loader. It checks whether each component's weights can be reconstructed from their Safetensors offsets and attached to its Forge patcher. This applies to compatible weights in bundled checkpoints and separate model files, including FP16 and BF16. The UI preset selects the files and model settings. Loading eligibility follows the selected components.
@@ -38,6 +52,10 @@ When Auto selects staging, it can keep unpatched CPU weights in RAM after Forge 
 After LoRA use, Auto can reuse the base component once Forge reports a full unload, clears its weight backups and patch identifier, and exits low-VRAM patching. If any check fails, the next request reads fresh weights. Forge applies the current LoRA to the base weights on load. Cached components skip a full Python garbage collection at the phase boundary. Device synchronization and allocator cleanup still run.
 
 When Auto stages an unpatched text encoder or diffusion model on CUDA and has enough RAM, it keeps references to the original frozen CPU parameters. At unload, the extension can restore those parameters without copying their values back from the GPU. This keeps more host memory occupied during inference. Components with active patches or Forge weight backups use normal unloading.
+
+When Auto stages a single unpatched diffusion model with `--pin-shared-memory` and at least two CUDA streams, it learns the order of eligible FP16 and BF16 linear weights during sampling. It copies the next pinned CPU matrix to VRAM while the GPU processes the current layer. Two reusable buffers together use at most 256 MiB and never exceed Forge's reported offload buffer allowance. This overlaps transfers with computation without reducing the number of bytes each layer needs. The log reports successful transfers as `Prefetched … diffusion weights`.
+
+Unexpected layer requests use Forge's normal transfer path. A buffer allocation failure disables prefetch for that stage. Patched diffusion models, including those with LoRA, keep Forge's transfer order because prefetch can delay adapter transfers. Disk streaming uses a separate path.
 
 For supported text-to-image models with static prompts, changing a diffusion-only LoRA can reuse Forge's prompt conditioning when the original unpatched text encoder is still active. The cache key still tracks the encoder patch identifier and other networks. A cloned or patched encoder retains the full network key. Persistent conditioning must be enabled to reuse results between jobs.
 

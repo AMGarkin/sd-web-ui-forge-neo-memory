@@ -15,7 +15,8 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from . import LOG, SAFETENSORS_SUFFIXES
-from .compatibility import DISK_HOOKS, STAGING_HOOKS, supports
+from .compatibility import CONDITIONING_HOOKS, DISK_HOOKS, PREFETCH_HOOKS, STAGING_HOOKS, supports
+from .prefetch import Prefetch
 
 BUILD = ContextVar("forge_memory_build", default=None)
 MOSS_CONDITIONING = ContextVar("forge_memory_moss_conditioning", default=None)
@@ -533,6 +534,7 @@ class Staging:
         self.memory = memory
         self.disk_supported = disk_supported
         self.cache_enabled = False
+        self.prefetch = None
         self.cached = {}
         self.active = []
         self.failed_releases = set()
@@ -705,9 +707,18 @@ class Staging:
 
     def release(self, keep=(), suppress_errors=False, cache=False):
         """Try every requested stage and report the first cleanup failure."""
+        failure = None
+        if self.prefetch is not None:
+            pending, self.prefetch = self.prefetch, None
+            try:
+                pending.close()
+            except BaseException as error:
+                if suppress_errors:
+                    LOG.exception("Failed to finish CUDA prefetch")
+                else:
+                    failure = error
         if not cache or (self.cached and not self.has_room(0)):
             self.cached.clear()
-        failure = None
         for stage in self.active[:]:
             if stage in keep:
                 continue
@@ -779,7 +790,7 @@ class Staging:
         LOG.info("Released %s weights in %.2f seconds.", stage.name, perf_counter() - started)
 
 
-def install(root, loader, args, enable_disk):
+def install(root, loader, args, enable_disk, enable_prefetch=False):
     """Install staging hooks and return their manager when Forge supports them."""
     if args.gpu_only:
         LOG.info("Staging is unavailable with --gpu-only.")
@@ -795,6 +806,27 @@ def install(root, loader, args, enable_disk):
 
     disk_supported = enable_disk and supports(root, "Disk streaming", DISK_HOOKS)
     stage = Staging(loader.memory_management, disk_supported)
+    can_prefetch = (
+        enable_prefetch and getattr(args, "pin_shared_memory", False)
+        and (getattr(args, "cuda_stream", 0) or 0) >= 2
+        and supports(root, "CUDA prefetch", PREFETCH_HOOKS)
+    )
+    stage.prefetch_supported = can_prefetch
+    if can_prefetch:
+        from backend.operations import ForgeOperations
+
+        real_cast = stage.memory.cast_to
+
+        @wraps(real_cast)
+        def cast_to(weight, dtype=None, device=None, non_blocking=False, copy=False, *, context=None):
+            """Use a fresh device copy for a predicted transfer, otherwise defer to Forge."""
+            if stage.prefetch is not None and context is not None and non_blocking and not copy:
+                tensor = stage.prefetch.take(weight, dtype, device)
+                if tensor is not None:
+                    return tensor
+            return real_cast(weight, dtype, device, non_blocking, copy, context=context)
+
+        stage.memory.cast_to = cast_to
     real_read = loader.load_torch_file
     real_assign = loader.load_state_dict
     real_ops = loader.using_forge_operations
@@ -804,7 +836,8 @@ def install(root, loader, args, enable_disk):
     real_reload = sd_models.forge_model_reload
     real_unload = sd_models.unload_model_weights
     real_cache_key = processing.StableDiffusionProcessing.cached_params
-    real_setup = processing.StableDiffusionProcessing.setup_conds
+    real_setup = getattr(processing.StableDiffusionProcessing, "setup_conds", None)
+    stage.conditioning_supported = supports(root, "Encoder sharing", CONDITIONING_HOOKS) and callable(real_setup)
     real_refiner = sd_samplers_common.apply_refiner
     real_preview = sd_samplers_common.single_sample_to_image
 
@@ -901,6 +934,13 @@ def install(root, loader, args, enable_disk):
                 if reuse:
                     session.loaded = next((item for item in stage.memory.current_loaded_models if item.model is session.patcher), None)
                     session.patches_uuid = uuid
+                if can_prefetch and stage.cache_enabled and len(requested) == 1:
+                    patcher = models[0]
+                    component = stage.component(patcher)
+                    if (component is not None and component.name == "diffusion model"
+                            and not component.disk and not component.patched and patcher.load_device.type == "cuda"
+                            and getattr(component.model, "model_offload_buffer_memory", 0)):
+                        stage.prefetch = Prefetch(component, patcher.load_device, ForgeOperations.Linear)
                 return result
             except BaseException:
                 stage.release(suppress_errors=True)
@@ -995,7 +1035,8 @@ def install(root, loader, args, enable_disk):
     sd_samplers_common.single_sample_to_image = preview
     processing.process_images_inner = process
     processing.StableDiffusionProcessing.cached_params = cache_key
-    processing.StableDiffusionProcessing.setup_conds = setup_conds
+    if stage.conditioning_supported:
+        processing.StableDiffusionProcessing.setup_conds = setup_conds
     sd_samplers_common.apply_refiner = apply_refiner
     sd_models.forge_model_reload = reload_model
     sd_models.unload_model_weights = unload_model

@@ -51,7 +51,7 @@ def supports(root, feature, hooks):
                 trees[path] = ast.parse((root / path).read_text(encoding="utf-8-sig"))
             if _fingerprint(trees[path], names) in accepted:
                 continue
-        except (OSError, UnicodeError, SyntaxError, LookupError):
+        except (OSError, UnicodeError, SyntaxError, LookupError, ValueError):
             pass
         LOG.warning("%s is unavailable: Forge hook changed in %s (%s).", feature, path, names)
         return False
@@ -138,15 +138,38 @@ STAGING_HOOKS = (
 )
 
 
+CONDITIONING_HOOKS = (
+    (
+        "modules/processing.py",
+        "StableDiffusionProcessing.setup_conds",
+        "e92580a0696c456a2d4f0ca82d70e562bfe95c15b88cb9d5f1b0eaaa3437209b",
+    ),
+)
+
+
+MANUAL_CAST = (
+    "backend/operations.py",
+    "weights_manual_cast",
+    "bc6d76742a33b67e5b7a95e50b22783da958d321b53ceda6a8c655491a4e46e7",
+)
+
+
 DISK_HOOKS = (
+    MANUAL_CAST,
     (
         "backend/operations.py",
-        "weights_manual_cast get_weight_and_bias",
-        "755dfc7e5cb8df02516ad4224be5b210452ac8658649ae84491be81d96821646",
+        "get_weight_and_bias",
+        "420adefc561cc6907c0d71c41bbcfabe93491a3b205e7be1d87be69ecc133669",
     ),
     (
         "backend/patcher/base.py",
         "LowVramPatch ModelPatcher._load_list ModelPatcher.model_size ModelPatcher.clone",
         "c36e92138c48aa09ace2204e962cf0a4d2977fe6849fac6d571527de1e7fad7c",
     ),
+)
+
+
+PREFETCH_HOOKS = (
+    MANUAL_CAST,
+    ("backend/memory_management.py", "cast_to", "300c490796d93a8ce91b70a97ba27a37d76e05fce15d450660146025eb4217dd"),
 )
