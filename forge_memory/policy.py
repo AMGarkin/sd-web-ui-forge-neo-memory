@@ -88,6 +88,8 @@ def install_policy(root, loader, sd_models, args, mode, can_pread, explicit):
 
     memory = loader.memory_management
     staged = staging.install(root, loader, args, mode in ("auto", "disk")) if not args.disable_mmap else None
+    if staged:
+        staged.cache_enabled = mode == "auto"
     original = loader.forge_loader
 
     @wraps(original)

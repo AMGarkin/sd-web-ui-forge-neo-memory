@@ -18,6 +18,11 @@ from . import LOG, SAFETENSORS_SUFFIXES
 from .compatibility import DISK_HOOKS, STAGING_HOOKS, supports
 
 BUILD = ContextVar("forge_memory_build", default=None)
+MOSS_CONDITIONING = ContextVar("forge_memory_moss_conditioning", default=None)
+VAE_PROJECTIONS = tuple(
+    f"{side}.mid_block.attentions.0.{projection}.weight"
+    for side in ("encoder", "decoder") for projection in ("to_q", "to_k", "to_v", "to_out.0")
+)
 DTYPES = {
     "BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64,
     "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "BOOL": torch.bool,
@@ -28,6 +33,13 @@ DTYPES = {
 
 class UnsupportedStage(Exception):
     pass
+
+
+@dataclass
+class EncoderPlacement:
+    patcher: object
+    loaded: object = None
+    patches_uuid: object = None
 
 
 def version(stat):
@@ -103,7 +115,11 @@ class FileWeights:
         with torch.inference_mode(False), ExitStack() as stack:
             files = {}
             for key, weight in self.entries.items():
-                if key.endswith(".comfy_quant"):
+                # Diffusers VAE conversion reshapes these matrices into 1x1
+                # kernels, losing the source attribute on meta tensor views.
+                if key.endswith(".comfy_quant") or (
+                    key in VAE_PROJECTIONS and len(weight.shape) == 2 and weight.size <= 4 * 1024**2
+                ):
                     result[key] = read_weight(stack, files, weight)
                     continue
                 if legacy_fp8 and key.endswith(".scale_input"):
@@ -279,6 +295,10 @@ class Stage:
         self.slots = []
         self.disk = None
         self.streamed = set()
+        self.versions = None
+        self.host_bytes = 0
+        self.patched = False
+        self.host_parameters = []
         self.model._forge_memory_stage = self
         for module, key, parameter, source in records:
             table = module._parameters if parameter else module._buffers
@@ -290,6 +310,59 @@ class Stage:
         """Order slots by the location of their main checkpoint tensor."""
         source = slot.source.primary if isinstance(slot.source, PackedWeight) else slot.source
         return source.path, source.offset
+
+    def enable_cache(self, versions):
+        """Estimate CPU storage including packed scales and dtype conversions."""
+        self.versions = versions
+        for slot in self.slots:
+            if isinstance(slot.source, PackedWeight):
+                for part in slot.source.parts.values():
+                    if isinstance(part, PackedPart):
+                        size = part.source.size
+                        if part.cast:
+                            size = size // part.source.dtype.itemsize * part.dtype.itemsize
+                        self.host_bytes += size
+            else:
+                self.host_bytes += slot.source.size // slot.source.dtype.itemsize * slot.dtype.itemsize
+
+    def cpu_weights(self):
+        """Only reuse complete, unpinned components with their original layout."""
+        weights = []
+        for slot in self.slots:
+            table = slot.module._parameters if slot.parameter else slot.module._buffers
+            tensor = table.get(slot.name)
+            if (tensor is None or tensor.device.type != "cpu" or tensor.dtype != slot.dtype
+                    or tuple(tensor.shape) != slot.source.shape or tensor.is_pinned()):
+                return None
+            weights.append(tensor)
+        return weights
+
+    def remember_host_parameters(self):
+        """Retain original storage without copying frozen tensors before CUDA placement."""
+        self.host_parameters = [
+            (slot, slot.module._parameters[slot.name].detach())
+            for slot in self.slots if slot.parameter and not slot.module._parameters[slot.name].requires_grad
+        ]
+
+    def unload(self, item):
+        """Restore clean CUDA parameters from RAM before Forge moves the rest to CPU."""
+        originals, self.host_parameters = self.host_parameters, []
+        patcher = item.model
+        if (not originals or self.patched or patcher.patches or patcher.backup or patcher.weight_wrapper_patches
+                or patcher.offload_device.type != "cpu"):
+            return item.model_unload()
+        replaced = []
+        try:
+            for slot, cpu in originals:
+                current = slot.module._parameters[slot.name]
+                if current.device.type == "cuda" and current.shape == cpu.shape and current.dtype == cpu.dtype:
+                    replaced.append((slot, current))
+                    slot.put(cpu)
+            return item.model_unload()
+        except BaseException:
+            for slot, tensor in replaced:
+                slot.module._parameters[slot.name] = tensor
+            raise
 
     def fill(self):
         """Load the component's live, non-streamed slots into CPU memory.
@@ -361,7 +434,7 @@ class Build:
                         raise UnsupportedStage("a loader target requires a non-tensor payload")
                     source = getattr(value, "_forge_memory_weight", None)
                     if value.is_meta and (source is None or value._version):
-                        raise UnsupportedStage("a loader transform changed the original tensor layout")
+                        raise UnsupportedStage(f"a loader transform changed the original tensor layout for {name}")
                     assignments[name] = value.to(target.dtype)
                     if source is not None:
                         records.append((module, key, parameter, source))
@@ -459,6 +532,8 @@ class Staging:
         """Track active and retained components alongside Forge's memory manager."""
         self.memory = memory
         self.disk_supported = disk_supported
+        self.cache_enabled = False
+        self.cached = {}
         self.active = []
         self.failed_releases = set()
         self.retained = set()
@@ -525,6 +600,9 @@ class Staging:
                 if function is not None:
                     setattr(model, name, self.wrap_conditioning(function, model))
             model._forge_memory_versions = file_versions(checkpoint, additional, files)
+            if self.cache_enabled and not disk:
+                for stage in stages:
+                    stage.enable_cache(model._forge_memory_versions)
             return model
         finally:
             BUILD.reset(token)
@@ -539,14 +617,35 @@ class Staging:
 
         Keep retained components active and release all stages if a load fails.
         """
-        pending = list(dict.fromkeys(self.component(patcher) for patcher in patchers))
+        pending = {}
+        for patcher in patchers:
+            component = self.component(patcher)
+            if component is not None:
+                pending[component] = pending.get(component, False) or bool(getattr(patcher, "patches", None))
         keep = set(pending) | self.retained
-        self.release(keep - self.failed_releases)
+        self.release(keep - self.failed_releases, cache=True)
+        if self.cached:
+            needed = sum(stage.host_bytes for stage in pending if stage not in self.active and stage not in self.cached)
+            if not self.has_room(needed):
+                self.cached.clear()
         try:
-            for component in pending:
-                if component is not None and component not in self.active:
+            for component, patched in pending.items():
+                if component in self.active:
+                    component.patched |= patched
+                else:
+                    component.patched = patched
                     self.active.append(component)
-                    component.fill()
+                    weights = self.cached.pop(component, None)
+                    if weights is None or files_changed(component.versions):
+                        component.fill()
+                    else:
+                        for slot, tensor in zip(component.slots, weights, strict=True):
+                            slot.put(tensor)
+                        LOG.info("Reused %s weights from RAM.", component.name)
+                    if (component.versions and component.name in ("text encoder", "diffusion model") and not patched
+                            and any(device.type == "cuda" for device in component.devices)
+                            and self.has_room(0)):
+                        component.remember_host_parameters()
         except BaseException:
             self.release(suppress_errors=True)
             raise
@@ -591,16 +690,29 @@ class Staging:
             self.release(keep, suppress_errors=True)
             raise
         else:
-            self.release(keep)
+            self.release(keep, cache=True)
 
-    def release(self, keep=(), suppress_errors=False):
+    @staticmethod
+    def has_room(needed):
+        """Check whether RAM and system commit can cover the requested bytes and a 3 GiB reserve."""
+        from .policy import GIB, memory_budget
+
+        budget = memory_budget()
+        required = needed + 3 * GIB
+        return budget is not None and budget.physical >= required and (
+            budget.commit is None or budget.commit >= required
+        )
+
+    def release(self, keep=(), suppress_errors=False, cache=False):
         """Try every requested stage and report the first cleanup failure."""
+        if not cache or (self.cached and not self.has_room(0)):
+            self.cached.clear()
         failure = None
         for stage in self.active[:]:
             if stage in keep:
                 continue
             try:
-                self.release_component(stage)
+                self.release_component(stage, cache)
             except BaseException as error:
                 if stage in self.active:
                     self.failed_releases.add(stage)
@@ -611,12 +723,14 @@ class Staging:
         if failure is not None:
             raise failure
 
-    def release_component(self, stage):
+    def release_component(self, stage, cache=False):
         """Synchronize devices, unload the component from Forge, and evict its weights.
 
         Clear cached allocations after removing the stage from the active list.
         """
         started = perf_counter()
+        restored = True
+        unloaded_any = False
         try:
             for device in stage.devices:
                 if device.type == "cuda":
@@ -625,7 +739,16 @@ class Staging:
                     torch.xpu.synchronize(device)
             for item in self.memory.current_loaded_models[:]:
                 if item.model is not None and item.model.model is stage.model:
-                    item.model_unload()
+                    patcher = item.model
+                    unloaded = stage.unload(item)
+                    unloaded_any = True
+                    if stage.patched or getattr(patcher, "patches", None):
+                        # Only reuse a patched component after Forge's full unpatch.
+                        restored = restored and (
+                            unloaded is True and getattr(patcher, "backup", None) == {}
+                            and getattr(stage.model, "current_weight_patches_uuid", False) is None
+                            and not getattr(stage.model, "model_lowvram", True)
+                        )
                     self.memory.current_loaded_models.remove(item)
         except BaseException:
             # Leave failed unloads active for retry. Replacing live device
@@ -636,10 +759,17 @@ class Staging:
                 except BaseException:
                     LOG.exception("Failed to close %s weight files", stage.name)
             raise
+        stage.host_parameters.clear()
+        # Forge has restored base weights and removed device patches at this point.
+        if cache and stage.versions and restored and (unloaded_any or not stage.patched) and self.has_room(0):
+            weights = stage.cpu_weights()
+            if weights is not None:
+                self.cached[stage] = weights
         stage.evict()
         self.active.remove(stage)
         self.failed_releases.discard(stage)
-        gc.collect()
+        if stage not in self.cached:
+            gc.collect()
         self.memory.soft_empty_cache(force=True)
         if any(device.type in {"cuda", "xpu"} for device in stage.devices):
             accelerator_memory = getattr(getattr(torch, "accelerator", None), "memory", None)
@@ -674,6 +804,7 @@ def install(root, loader, args, enable_disk):
     real_reload = sd_models.forge_model_reload
     real_unload = sd_models.unload_model_weights
     real_cache_key = processing.StableDiffusionProcessing.cached_params
+    real_setup = processing.StableDiffusionProcessing.setup_conds
     real_refiner = sd_samplers_common.apply_refiner
     real_preview = sd_samplers_common.single_sample_to_image
 
@@ -717,6 +848,17 @@ def install(root, loader, args, enable_disk):
         finally:
             build.defer = False
 
+    @wraps(real_setup)
+    def setup_conds(self, *args, **kwargs):
+        """Share encoder placement between prompts within one supported conditioning pass."""
+        if not getattr(self.sd_model, "is_moss_image", False):
+            return real_setup(self, *args, **kwargs)
+        token = MOSS_CONDITIONING.set(EncoderPlacement(self.sd_model.forge_objects.clip.patcher))
+        try:
+            return real_setup(self, *args, **kwargs)
+        finally:
+            MOSS_CONDITIONING.reset(token)
+
     @wraps(real_load)
     def load_models(models, memory_required=0, force_patch_weights=False, minimum_memory_required=None, force_full_load=False):
         """Prepare weights for requested models and their dependent patchers.
@@ -728,6 +870,19 @@ def install(root, loader, args, enable_disk):
             models = list(models)
             requested = list(models)
             requested.extend(child for patcher in models for child in patcher.model_patches_models())
+            session = MOSS_CONDITIONING.get()
+            reuse = (
+                session is not None and len(requested) == 1 and requested[0] is session.patcher
+                and not memory_required and minimum_memory_required is None
+                and not force_patch_weights and not force_full_load
+            )
+            if session is not None:
+                uuid = getattr(session.patcher, "patches_uuid", None)
+                if reuse and session.loaded is not None and session.patches_uuid == uuid and any(
+                    item is session.loaded and item.model is session.patcher for item in stage.memory.current_loaded_models
+                ):
+                    return
+                session.loaded = None
             stage.select(requested)
             streamed_bytes = 0
             for patcher in dict.fromkeys(requested):
@@ -738,11 +893,15 @@ def install(root, loader, args, enable_disk):
             if minimum_memory_required is not None:
                 minimum_memory_required += streamed_bytes
             try:
-                return real_load(
+                result = real_load(
                     models, memory_required=memory_required + streamed_bytes,
                     force_patch_weights=force_patch_weights, minimum_memory_required=minimum_memory_required,
                     force_full_load=force_full_load,
                 )
+                if reuse:
+                    session.loaded = next((item for item in stage.memory.current_loaded_models if item.model is session.patcher), None)
+                    session.patches_uuid = uuid
+                return result
             except BaseException:
                 stage.release(suppress_errors=True)
                 raise
@@ -784,6 +943,22 @@ def install(root, loader, args, enable_disk):
     def cache_key(self, *args, **kwargs):
         """Include staged file versions and text encoder patch identity in the cache key."""
         key = real_cache_key(self, *args, **kwargs)
+        if (getattr(self.sd_model, "is_moss_image", False)
+                and isinstance(self, processing.StableDiffusionProcessingTxt2Img)
+                and key[2] is None and not self.enable_hr and not self.sd_model.ref_latents
+                and self.sd_model.ini_latent is None and all("[" not in prompt for prompt in key[0])):
+            # A static prompt in this integration uses the same conditioning at every step.
+            # Scheduled edits and alternations use square brackets.
+            key = (key[0], None, *key[2:])
+            # Forge clones CLIP when a LoRA affects text. Only ignore LoRA
+            # names/strengths while the original unpatched encoder is in use.
+            original = getattr(self.sd_model, "forge_objects_original", None)
+            clip = self.sd_model.forge_objects.clip
+            if (original is not None and clip is original.clip and isinstance(key[3], dict)
+                    and not clip.patcher.patches and not clip.patcher.weight_wrapper_patches
+                    and getattr(clip.patcher, "patches_uuid", None) is not None):
+                networks = {name: data for name, data in key[3].items() if name != "lora"}
+                key = (*key[:3], networks, *key[4:], clip.patcher.patches_uuid)
         files = getattr(self.sd_model, "_forge_memory_versions", None)
         if files is None:
             return key
@@ -820,6 +995,7 @@ def install(root, loader, args, enable_disk):
     sd_samplers_common.single_sample_to_image = preview
     processing.process_images_inner = process
     processing.StableDiffusionProcessing.cached_params = cache_key
+    processing.StableDiffusionProcessing.setup_conds = setup_conds
     sd_samplers_common.apply_refiner = apply_refiner
     sd_models.forge_model_reload = reload_model
     sd_models.unload_model_weights = unload_model

@@ -1,6 +1,18 @@
 PROJECT_BRIEF.md
-tests/*
-!tests/test_*.py
+# Keep local Forge checkouts, benchmark scripts and generated files private.
+/tests/*
+!/tests/test_compatibility.py
+!/tests/test_disk.py
+!/tests/test_memory.py
 __pycache__/
 *.py[cod]
 /assets/
+.venv/
+.env
+.env.*
+*.log
+*.zip
+*.safetensors
+*.sft
+*.gguf
+*.ckpt

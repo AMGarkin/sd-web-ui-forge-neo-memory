@@ -33,17 +33,63 @@ Forge Neo controls text encoder precision in every mode. On supported devices, r
 
 Staging holds the model structure, validated file offsets, and the weights Forge needs for the current phase. A request can keep several components active when they are needed together, such as a text encoder and VAE used for reference images. When a phase ends, the extension releases deferred weights that Forge no longer needs. Later requests can reload them. Model file versions and text encoder patch identity participate in conditioning cache invalidation.
 
+When Auto selects staging, it can keep unpatched CPU weights in RAM after Forge unloads a component from the GPU. A changed prompt still runs the text encoder. Look for `Reused text encoder weights from RAM` in the console. Auto checks available RAM and Windows commit at stage transitions and drops the cache if the next load would leave less than 3 GiB of headroom. It checks file versions before reuse and clears the cache on unload, model replacement or a generation error. This can leave several GiB of RAM occupied between requests. Use `--forge-memory-mode staged` for direct reads without this cache.
+
+After LoRA use, Auto can reuse the base component once Forge reports a full unload, clears its weight backups and patch identifier, and exits low-VRAM patching. If any check fails, the next request reads fresh weights. Forge applies the current LoRA to the base weights on load. Cached components skip a full Python garbage collection at the phase boundary. Device synchronization and allocator cleanup still run.
+
+When Auto stages an unpatched text encoder or diffusion model on CUDA and has enough RAM, it keeps references to the original frozen CPU parameters. At unload, the extension can restore those parameters without copying their values back from the GPU. This keeps more host memory occupied during inference. Components with active patches or Forge weight backups use normal unloading.
+
+For supported text-to-image models with static prompts, changing a diffusion-only LoRA can reuse Forge's prompt conditioning when the original unpatched text encoder is still active. The cache key still tracks the encoder patch identifier and other networks. A cloned or patched encoder retains the full network key. Persistent conditioning must be enabled to reuse results between jobs.
+
 Disk mode streams eligible Forge diffusion linear weights through one reusable **16 MiB** pinned host buffer, with one synchronous read in flight. It waits for the CUDA copy before refilling the buffer and applies Forge's active weight patches to the device copy. Other compatible components use staging. Repeated sampling steps can reread substantial data, so storage speed and the OS file cache affect sampling time.
 
 Refiner jobs on a staged base model use Forge's full checkpoint reload so the refiner gets its own weight sources, including when Forge's experimental in-place state dict reload is enabled.
 
 ## Validation
 
-### MOSS Image on Forge Neo
+### CUDA streams and NVML with a quantized text encoder
+
+The RTX 4060 test used Forge Neo `8b582a82` with a model-specific extension, Auto staging, CUDA streams, pinned memory, fast FP16, CK attention and NVML with the default VRAM reserve. ComfyUI used DynamicVRAM, fast disk and PyTorch attention. Both ran a BF16 diffusion model, a W4A8 text encoder, a full-size VAE, 512 × 512, eight ER SDE steps, SGM Uniform, CFG 1, seed 1701 and LoRA strength 0.8. Each cell represents one request in the same sequence, excluding initial model construction and PNG saving. ComfyUI reused conditioning for identical prompts with model-only LoRAs.
+
+| Request | Previous Auto | Updated Auto | ComfyUI |
+|---|---:|---:|---:|
+| First image with LoRA A | 21.02 s | 19.49 s | 9.78 s |
+| Change prompt | 10.02 s | 9.88 s | 7.36 s |
+| Repeat | 7.31 s | 7.99 s | 5.22 s |
+| Switch to LoRA B | 10.53 s | 8.02 s | 5.49 s |
+| Restore LoRA A | 10.50 s | 8.20 s | 5.62 s |
+| Remove LoRA and restore initial prompt | 8.11 s | 7.53 s | 5.97 s |
+
+With dynamic placement, some Forge PNGs differed between runs even with matching conditioning hashes. A separate two-step comparison capped diffusion weight placement at 4,200 MiB. All four PNGs matched across versions for LoRA A, LoRA B, restored LoRA A and no LoRA. ComfyUI reported a cleanup exception during interpreter shutdown after all six outputs were saved.
+
+### Compatibility with a model-specific extension
+
+On Forge Neo `8b582a82`, the loader reshapes the small Diffusers VAE attention projections into 1×1 kernels. Staging reads those small matrices during construction so Forge can reshape them. In Disk mode, streamed linear layers use the eager input activation path so the layer's forward hook can supply the weight before the FP16 operation.
+
+In the tested integration, positive and negative prompts can share a single encoder placement during conditioning. Forge still encodes distinct texts separately. With persistent conditioning enabled, ordinary text-to-image prompts can reuse their conditioning across step counts. Bracketed schedules, high-resolution passes and reference inputs keep Forge's step-sensitive key.
+
+### Repeated prompts and LoRA changes
+
+On 19 December 2026, Forge Neo `69db0b8` and ComfyUI `4cd0211e` ran six consecutive requests each on an RTX 4060 (8 GB) with 32 GB RAM. Both used a BF16 diffusion model, a 9B W4A8 text encoder and a full-size VAE, PyTorch attention, a 2 GiB VRAM reserve, 512 × 512, seed 1701, CFG 1, eight ER SDE steps and SGM Uniform. Both LoRAs used strength 0.8. The prompt changed from “A yellow lighthouse above a rocky coast at dawn” to “A red lighthouse above a rocky coast at dawn”.
+
+| Request in order | Auto before LoRA cache reuse | Auto with LoRA cache reuse | ComfyUI DynamicVRAM |
+|---|---:|---:|---:|
+| Yellow, first request without LoRA | 18.39 s | 18.80 s | 8.78 s |
+| Yellow, enable LoRA A | 15.23 s | 14.03 s | 8.28 s |
+| Red, keep LoRA A | 17.93 s | 12.43 s | 7.41 s |
+| Red, switch to LoRA B | 17.86 s | 12.28 s | 7.02 s |
+| Red, restore LoRA A | 19.51 s | 12.66 s | 7.36 s |
+| Yellow, remove LoRA | 15.96 s | 11.01 s | 6.25 s |
+
+These are individual measurements. Timings exclude initial model construction and PNG saving. Forge ran its image processing pipeline. ComfyUI ran the equivalent nodes directly with fast disk enabled and encoded each prompt again. The baseline already reused unpatched components. All six Forge PNG hashes matched their baseline counterparts. Each application reproduced its own earlier output after restoring LoRA A and after removing it. The two applications produced different images.
+
+Separate runs of the first three requests tested Forge's transfer options. With the red prompt and LoRA A, `--cuda-stream 2` took 11.21 s, `--pin-shared-memory` took 12.87 s and both together took 11.38 s. The two runs with CUDA streams produced identical PNGs to each other. Both differed from the default for the LoRA images. Forge reported 131 low-VRAM patches with streams and 128 without. The extension leaves these options under user control.
+
+### Loading modes with a quantized text encoder
 
 On 17 December 2026, all six loading modes produced identical pixels. **Auto selected staging** and finished in 20.61 seconds. **Disk used the least process RAM**, peaking at 5.74 GiB. Compared with Off, that was a 72% reduction in peak process RAM for 1.43 seconds of additional load and generation time. Disk streamed 75.70 GiB of weights across eight sampling steps.
 
-The test ran on Windows with Forge Neo `69db0b8`, a GeForce RTX 4060 (8 GB VRAM), and 32 GB RAM. It used MOSS Image SFT BF16, the Qwen3.5 9B W4A8 GPTQ text encoder, and the full FLUX.2 VAE. Each run generated one 512 × 512 image with the prompt “A yellow lighthouse above a rocky coast at dawn”, seed 1701, eight Euler steps, the Simple scheduler, CFG 1, PyTorch attention, and a 2 GiB VRAM reserve.
+The test ran on Windows with Forge Neo `69db0b8`, a GeForce RTX 4060 (8 GB VRAM), and 32 GB RAM. It used a BF16 diffusion model, a 9B W4A8 text encoder and a full-size VAE. Each run generated one 512 × 512 image with the prompt “A yellow lighthouse above a rocky coast at dawn”, seed 1701, eight Euler steps, the Simple scheduler, CFG 1, PyTorch attention, and a 2 GiB VRAM reserve.
 
 | Loading mode | Peak process working set | Peak system commit | Peak device-wide GPU use | Load | Conditioning | Sampling | Decode | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -60,15 +106,15 @@ Each mode ran once in a fresh process with the Windows file cache available at t
 
 Both recovery tests forced Auto to start with standard loading. After Forge read the diffusion checkpoint, a temporary CUDA memory limit on the benchmark process caused a real 256 MiB allocation to fail. A separate run injected a Python `MemoryError` at the same point to simulate host memory exhaustion. In each case, Forge cleaned up, retried once with staging, and reproduced the baseline image. A second generation in the same process after the CUDA failure also matched. These tests cover failures during model loading.
 
-In separate Disk runs, applying a LoRA changed the image. Cancellation released the staged weights, and the next plain generation matched the original plain image. Image-to-image generation, reference-image conditioning, a 640 × 640 high-resolution pass, and switching to the INT8 ConvRot refiner also completed successfully. An earlier Disk run used a locally converted FP16 copy of the MOSS diffusion checkpoint.
+In separate Disk runs, applying a LoRA changed the image. Cancellation released the staged weights, and the next plain generation matched the original plain image. Image-to-image generation, reference-image conditioning, a 640 × 640 high-resolution pass, and switching to the INT8 ConvRot refiner also completed successfully. An earlier Disk run used an FP16 conversion of the diffusion checkpoint.
 
-### Earlier FLUX.2 Klein 9B comparison
+### Earlier comparison with a 9B diffusion model
 
-The FLUX.2 and ComfyUI results below come from earlier runs with different models and software revisions. Compare loading modes within each benchmark.
+The Forge Neo and ComfyUI results below come from earlier runs with different models and software revisions. Compare loading modes within each benchmark.
 
-On a clean checkout at `223b937b`, Forge selected BF16 for the Qwen3 8B text encoder without a precision flag. Both staged modes reproduced the pixel hash from the earlier comparison. The extension's pread option also passed startup and Safetensors read checks.
+On a clean checkout at `223b937b`, Forge selected BF16 for the 8B text encoder without a precision flag. Both staged modes reproduced the pixel hash from the earlier comparison. The extension's pread option also passed startup and Safetensors read checks.
 
-The benchmark used a clean checkout of the public Forge Neo `neo` branch at `22505e9e`, before Forge added native BF16 text encoder selection, and ComfyUI at `82994d9c`. Both ran on Windows with a GeForce RTX 4060 (8 GB VRAM) and 32 GB RAM. Each application used the same FLUX.2 Klein 9B diffusion model, Qwen3 8B text encoder, and full FLUX.2 VAE in BF16. The workload used a 512 × 512 image, eight Euler steps with the FLUX.2 schedule, CFG 1, the same prompt and seed, PyTorch attention, and a requested 2 GiB VRAM reserve.
+The benchmark used a clean checkout of the public Forge Neo `neo` branch at `22505e9e`, before Forge added native BF16 text encoder selection, and ComfyUI at `82994d9c`. Both ran on Windows with a GeForce RTX 4060 (8 GB VRAM) and 32 GB RAM. Each application used the same 9B diffusion model, 8B text encoder, and full-size VAE in BF16. The workload used a 512 × 512 image, eight Euler steps with the model-specific schedule, CFG 1, the same prompt and seed, PyTorch attention, and a requested 2 GiB VRAM reserve.
 
 | Loading mode | Peak process working set | Peak system commit | Peak device-wide GPU use | Load | Conditioning | Sampling | Decode | Total |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

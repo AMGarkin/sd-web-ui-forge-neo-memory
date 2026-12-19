@@ -18,4 +18,4 @@ Stop Forge Neo, remove this extension's startup flags, and delete the `extension
 
 ## Tests
 
-From the extension directory, run `python -B -m unittest discover -s tests -p "test_*.py"` with Forge Neo's Python environment. The streaming test uses CUDA when available. The other tests run without a GPU or downloaded checkpoints.
+From the extension directory, run `python -B -m unittest discover -s tests -p "test_*.py"` with Forge Neo's Python environment. Tests generate their own small fixtures. CUDA-specific tests are skipped when no CUDA device is available.

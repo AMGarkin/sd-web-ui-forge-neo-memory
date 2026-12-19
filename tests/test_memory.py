@@ -22,6 +22,7 @@ from preload import preload
 
 class RegistrationTests(unittest.TestCase):
     def test_clean_and_native_parser(self):
+        """Check argument registration with and without native pread support."""
         for native in (False, True):
             parser = argparse.ArgumentParser()
             parser.add_argument("--disable-mmap", action="store_true")
@@ -34,6 +35,7 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(parser.parse_args([]).forge_memory_mode, "auto")
 
     def test_conflict(self):
+        """Verify that incompatible startup flags report a clear error."""
         for arguments in (["--disable-mmap"], ["--forge-memory-mode", "off"]):
             with (
                 patch.object(sys, "argv", ["forge", "--safetensors-pread", *arguments]),
@@ -45,7 +47,103 @@ class RegistrationTests(unittest.TestCase):
 
 
 class WeightsTests(unittest.TestCase):
+    def test_diffusers_vae_projections_survive_reshape(self):
+        """Check that attention matrices survive conversion to convolution kernels."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vae.safetensors"
+            key = "encoder.mid_block.attentions.0.to_q.weight"
+            weight = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+            save_file({key: weight, "other.weight": weight.clone()}, path)
+            state = FileWeights.inspect(path).placeholders()
+            self.assertTrue(torch.equal(state[key].reshape(4, 4, 1, 1)[:, :, 0, 0], weight))
+            self.assertTrue(state["other.weight"].is_meta)
+
+    def test_patched_cache_requires_full_forge_restore(self):
+        """Allow cached base weights only after Forge fully removes active patches."""
+        cpu = torch.device("cpu")
+        for unloaded, backup, uuid, lowvram, expected in (
+            (True, {}, None, False, True),
+            (False, {}, None, False, False),
+            (True, {"weight": object()}, None, False, False),
+            (True, {}, "old", False, False),
+            (True, {}, None, True, False),
+        ):
+            with self.subTest(unloaded=unloaded, backup=backup, uuid=uuid, lowvram=lowvram):
+                model = torch.nn.Module()
+                model.current_weight_patches_uuid = "lora"
+                model.model_lowvram = True
+                patcher = SimpleNamespace(model=model, load_device=cpu, offload_device=cpu,
+                                          patches={"weight": object()}, backup={})
+                stage = Stage("diffusion model", patcher, [])
+                stage.enable_cache({Path("model"): ()})
+
+                def unload():
+                    """Simulate the patcher state left by a complete or partial unload."""
+                    model.current_weight_patches_uuid = uuid
+                    model.model_lowvram = lowvram
+                    patcher.backup = backup
+                    return unloaded
+
+                item = SimpleNamespace(model=patcher, model_unload=unload)
+                manager = Staging(Mock(current_loaded_models=[item]))
+                with patch.object(manager, "has_room", return_value=True):
+                    manager.select([patcher])
+                    manager.select([])
+                    self.assertEqual(stage in manager.cached, expected)
+
+    def test_auto_reuses_cpu_weights_and_drops_them_under_pressure(self):
+        """Test CPU weight reuse, memory pressure, cancellation and missing files."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.safetensors"
+            original = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+            save_file({"weight": original}, path)
+            source = FileWeights.inspect(path).entries["weight"]
+            model = torch.nn.Linear(4, 4, bias=False, device="meta")
+            cpu = torch.device("cpu")
+            patcher = SimpleNamespace(model=model, load_device=cpu, offload_device=cpu)
+            stage = Stage("text encoder", patcher, [(model, "weight", True, source)])
+            stage.enable_cache({path: source.version})
+            self.assertEqual(stage.host_bytes, 64)
+            manager = Staging(Mock(current_loaded_models=[]))
+            with patch("forge_memory.policy.memory_budget", return_value=Budget(8 * GIB, 8 * GIB)) as budget:
+                manager.select([patcher])
+                manager.select([])
+                self.assertTrue(model.weight.is_meta)
+                with patch("forge_memory.staging.read_exact", side_effect=AssertionError):
+                    manager.select([patcher])
+                    self.assertTrue(torch.equal(model.weight, original))
+                for available in (None, Budget(GIB, None), Budget(8 * GIB, GIB)):
+                    manager.select([])
+                    self.assertIn(stage, manager.cached)
+                    budget.return_value = available
+                    manager.select([])
+                    self.assertFalse(manager.cached)
+                    budget.return_value = Budget(8 * GIB, 8 * GIB)
+                    manager.select([patcher])
+                manager.select([])
+                manager.release()
+                self.assertFalse(manager.cached)
+                patcher.patches = {"weight": [object()]}
+                manager.select([patcher])
+                model.weight.zero_()
+                manager.select([])
+                self.assertFalse(manager.cached)
+                patcher.patches.clear()
+                manager.select([patcher])
+                self.assertTrue(torch.equal(model.weight, original))
+                with self.assertRaises(RuntimeError), manager.release_after():
+                    manager.select([])
+                    raise RuntimeError("cancelled")
+                self.assertFalse(manager.cached)
+                manager.select([patcher])
+                manager.select([])
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    manager.select([patcher])
+                self.assertFalse(manager.cached)
+
     def test_pread_and_manifest(self):
+        """Check pread selection, metadata and byte ranges for both supported suffixes."""
         with tempfile.TemporaryDirectory() as directory:
             for suffix in ("safetensors", "sft"):
                 path = Path(directory) / f"model.{suffix}"
@@ -55,6 +153,7 @@ class WeightsTests(unittest.TestCase):
                 calls = []
 
                 def safe_open(filename, framework, device="cpu", *, backend=None):
+                    """Record the backend argument and delegate to the real Safetensors reader."""
                     calls.append(backend)
                     return real_safe_open(filename, framework, device, **({"backend": backend} if backend else {}))
 
@@ -79,6 +178,7 @@ class WeightsTests(unittest.TestCase):
                 self.assertTrue(info.placeholders()["weight"].is_meta)
 
     def test_memory_classification(self):
+        """Check memory budgets and distinguish allocation failures from invalid inputs."""
         self.assertTrue(use_pread(Budget(28 * GIB, 34 * GIB), 20 * GIB, 8 * GIB, 2 * GIB, True))
         self.assertFalse(use_pread(Budget(14 * GIB, 34 * GIB), 20 * GIB, 8 * GIB, 2 * GIB, True))
         self.assertTrue(allocation_error(torch.OutOfMemoryError("CUDA out of memory"), torch))
@@ -86,6 +186,7 @@ class WeightsTests(unittest.TestCase):
         self.assertFalse(allocation_error(FileNotFoundError("Missing encoder"), torch))
 
     def test_only_allocation_failures_retry_and_cleanup_precedes_inspection(self):
+        """Verify that only allocation failures trigger a staged retry after cleanup."""
         memory = Mock()
         memory.current_loaded_models = []
         memory.extra_reserved_memory.return_value = GIB
@@ -94,6 +195,7 @@ class WeightsTests(unittest.TestCase):
         staged.build.return_value = marker
 
         def inspect_after_cleanup(_):
+            """Confirm that Forge unloaded its models before inspecting the retry candidate."""
             self.assertTrue(memory.unload_all_models.called)
             return {"eligible": True}
 
@@ -136,6 +238,7 @@ class WeightsTests(unittest.TestCase):
             staged.build.assert_called_once()
 
     def test_quantization_metadata_is_outside_staging(self):
+        """Reject quantization metadata without a usable layer description."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "quantized.safetensors"
             save_file({"weight": torch.zeros(4, dtype=torch.bfloat16)}, path,
@@ -144,6 +247,7 @@ class WeightsTests(unittest.TestCase):
                 FileWeights.inspect(path)
 
     def test_bundled_plain_weights_and_mixed_file_formats(self):
+        """Inspect mixed checkpoint formats and preserve the dtypes of bundled weights."""
         planner = Staging(None)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bundle.safetensors"
@@ -164,6 +268,7 @@ class WeightsTests(unittest.TestCase):
                 self.assertFalse(any(value.is_inference() for value in placeholders.values()))
 
     def test_stages_can_share_a_request_and_keep_a_nested_dependency(self):
+        """Keep shared components active across nested requests and release them at the end."""
         memory = Mock()
         memory.current_loaded_models = []
         planner = Staging(memory)

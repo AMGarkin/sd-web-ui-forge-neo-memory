@@ -183,4 +183,7 @@ def install_linear(module, name, slots, disk, patch_type):
                 slot.evict()
 
     module._apply = apply
+    # Forge's fused FP16 linear_input_act reads weight directly, bypassing
+    # forward. Request its eager activation path for streamed linears only.
+    module._full_precision_mm = True
     module.forward = forward
