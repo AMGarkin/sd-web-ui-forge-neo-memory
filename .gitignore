@@ -6,7 +6,8 @@ PROJECT_BRIEF.md
 !/tests/test_memory.py
 __pycache__/
 *.py[cod]
-/assets/
+/assets/*
+!/assets/forge-neo-memory.jpg
 .venv/
 .env
 .env.*
