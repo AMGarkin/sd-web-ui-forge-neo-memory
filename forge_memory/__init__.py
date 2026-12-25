@@ -87,6 +87,7 @@ def install():
         mode, status(policy), pread, status(staged), status(staged and staged.disk_supported),
         status(staged and staged.cache_enabled), status(staged and staged.conditioning_supported),
         status(staged and staged.prefetch_supported),
+        extra={"highlighter": None},  # Keep Rich from coloring each key=value pair.
     )
 
 
