@@ -54,7 +54,3 @@ See the [documentation](DOCUMENTATION.md) for supported revisions, startup optio
 ## Uninstall
 
 Stop Forge Neo, remove any startup flags you added for this extension, and delete `extensions/sd-web-ui-forge-neo-memory`. Start Forge Neo again. If you chose a custom folder name during installation, use that name instead.
-
-## Tests
-
-From the extension directory, run `python -B -m unittest discover -s tests -p "test_*.py"` with Forge Neo's Python environment. Tests generate their own small fixtures. CUDA-specific tests are skipped when no CUDA device is available.
