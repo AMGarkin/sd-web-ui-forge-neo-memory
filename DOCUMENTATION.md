@@ -2,7 +2,11 @@
 
 ## Compatibility
 
-The extension targets the public Forge Neo `neo` branch. It checks the Python definitions it depends on at startup. Updates elsewhere in those files, formatting changes, comments, and docstring edits leave the hooks available. If a checked definition changes, the console identifies the affected feature and hook. A change to a disk streaming hook falls back to staging. A change to a required staging hook leaves Forge's standard loader available. Updates to private Forge internals used by the extension may still require an extension update. [Forge Neo revision `69db0b8`](https://github.com/Haoming02/sd-webui-forge-classic/commit/69db0b8f9409f5a62e85d7e324d38e6cfcb87c74)
+The extension targets the public Forge Neo `neo` branch. It checks the Python definitions it depends on at startup. Updates elsewhere in those files, formatting changes, comments, and docstring edits leave the hooks available. If a checked definition changes, the console identifies the affected feature and hook. A change to a disk streaming hook falls back to staging. A change to a required staging hook leaves Forge's standard loader available. Updates to private Forge internals used by the extension may still require an extension update.
+
+With [Forge Neo revision `16c5cef4`](https://github.com/Haoming02/sd-webui-forge-classic/commit/16c5cef4914049874cd9781d1606ecc5b44047da), staged loading follows Forge's embedding storage and output precision settings. The extension clears Forge's mmap marker on CPU buffers read with pread so that low-VRAM offloading can release those buffers.
+
+The compatibility checks also cover the updated processing overrides in [Forge Neo revision `1619d0db`](https://github.com/Haoming02/sd-webui-forge-classic/commit/1619d0dbe0285df488db947b7f9f00345a9396e4).
 
 ### Startup diagnostics
 
@@ -49,7 +53,7 @@ Staging holds the model structure, validated file offsets, and the weights Forge
 
 When Auto selects staging, it can keep unpatched CPU weights in RAM after Forge unloads a component from the GPU. A changed prompt still runs the text encoder. Look for `Reused text encoder weights from RAM` in the console. Auto checks available RAM and Windows commit at stage transitions and drops the cache if the next load would leave less than 3 GiB of headroom. It checks file versions before reuse and clears the cache on unload, model replacement or a generation error. This can leave several GiB of RAM occupied between requests. Use `--forge-memory-mode staged` for direct reads without this cache.
 
-After LoRA use, Auto can reuse the base component once Forge reports a full unload, clears its weight backups and patch identifier, and exits low-VRAM patching. If any check fails, the next request reads fresh weights. Forge applies the current LoRA to the base weights on load. Cached components skip a full Python garbage collection at the phase boundary. Device synchronization and allocator cleanup still run.
+After LoRA use, Auto can reuse the base component once Forge reports a full unload, clears its weight backups and patch identifier, and exits low-VRAM patching. If any check fails, the next request reads fresh weights. Auto restores frozen parameters directly from RAM to avoid PyTorch version counter errors when reusing quantized weights across prompts. Forge applies the current LoRA to the base weights on load. Cached components skip a full Python garbage collection at the phase boundary. Device synchronization and allocator cleanup still run.
 
 When Auto stages an unpatched text encoder or diffusion model on CUDA and has enough RAM, it keeps references to the original frozen CPU parameters. At unload, the extension can restore those parameters without copying their values back from the GPU. This keeps more host memory occupied during inference. Components with active patches or Forge weight backups use normal unloading.
 

@@ -58,12 +58,13 @@ def supports(root, feature, hooks):
     return True
 
 
-# Reviewed against upstream 22505e9, 223b937 and 69db0b8.
+# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4 and 1619d0db.
 PREAD_HOOKS = (
     (
         "backend/utils.py",
         "load_torch_file",
         "fd63ff93851ddde1684ee5ae55a93899a54240ec8d24868818a69c1bf16ee14b",
+        "4e070f066dc8ed233a09cc402068d2fa0c2409b2606fb87a6aa36558b23270c8",  # 16c5cef4
     ),
 )
 
@@ -88,16 +89,19 @@ STAGING_HOOKS = (
         "load_huggingface_component split_state_dict _load_unet _load_diffuser",
         "9bb95205951561a4ae2f3f7d1f9b49a5f4cfcb56ebaf249a8f20860aab5bbede",  # 22505e9
         "105f5fc7c7403dca8e4164d1857fecf457f0dba5d5ceaa883401f848a2649a9c",  # 223b937, 69db0b8
+        "4081340a825d6a30d09a9b9f91b6f54539d39a22cff21c9f449fc33b3a986aaa",  # 16c5cef4
     ),
     (
         "backend/operations.py",
         "using_forge_operations ForgeOperations",
         "988ece28e04d118857ab5b8af2116ba7c418fd4023edbe686d3b07880a50aecf",
+        "029c59ba2640946b1e3041303316bb5a1220d1c6fec5a8bde301203c435d0003",  # 16c5cef4
     ),
     (
         "backend/state_dict.py",
         "load_state_dict",
         "67524b3890611a8ec50714657de181bb72a160697dfe1a17692dcdfb54758985",
+        "a34d74001a784a19d3d6ee2c2f8f44ed1e946d2f5d31a67be476189c148f364b",  # 16c5cef4
     ),
     (
         "backend/memory_management.py",
@@ -109,6 +113,7 @@ STAGING_HOOKS = (
         "ModelPatcher.model_patches_models ModelPatcher.load ModelPatcher.unpatch_model",
         "e72ad6e315d1ae24ce0708f98cd1528625c6a3b02a2b5f4903720698d4fd291d",  # 22505e9, 223b937
         "06857663d5b630dd0586de42c91d0f9b12ddeedfc45660a6cfe69a0f51b0e0cb",  # 69db0b8
+        "61e6be2d388bdf048124fac951dff05d70962e35b5cfe5752bbe1488f36e9536",  # 16c5cef4
     ),
     (
         "backend/patcher/unet.py",
@@ -124,6 +129,7 @@ STAGING_HOOKS = (
         "modules/processing.py",
         "process_images StableDiffusionProcessing.cached_params",
         "952b958c2f4eeb3531849fd6e4f85d702401094f98996943dff320e9fb1431bc",
+        "b7a9e281266d486494fee08c8867b91d4681206a882b3171abf86de20921518e",  # 1619d0db
     ),
     (
         "modules/sd_models.py",

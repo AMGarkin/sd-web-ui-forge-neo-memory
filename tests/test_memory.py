@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from forge_memory import PREAD, install_pread
 from forge_memory.policy import Budget, GIB, allocation_error, install_policy, use_pread
-from forge_memory.staging import FileWeights, Stage, Staging, UnsupportedStage, byte_view, read_exact
+from forge_memory.staging import Build, FileWeights, Stage, Staging, UnsupportedStage, byte_view, read_exact
 from preload import preload
 
 
@@ -47,6 +47,32 @@ class RegistrationTests(unittest.TestCase):
 
 
 class WeightsTests(unittest.TestCase):
+    def test_embedding_storage_survives_reload(self):
+        ops = SimpleNamespace(Embedding=torch.nn.Embedding, RMSNorm=torch.nn.RMSNorm)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {
+            "backend.operations": SimpleNamespace(ForgeOperations=ops),
+        }):
+            path = Path(directory) / "embedding.sft"
+            weight = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+            save_file({"weight": weight}, path)
+            for preserve, modern in ((True, True), (False, True), (True, False)):
+                model = torch.nn.Embedding(4, 4, device="meta", dtype=torch.float32)
+                model.parameters_manual_cast = True
+                if modern:
+                    model.out_dtype = None
+                build = Build({})
+                build.register(model, FileWeights.inspect(path).placeholders(), (), None, None,
+                               preserve_embedding_dtype=preserve)
+                expected = torch.bfloat16 if modern and preserve else torch.float32
+                self.assertEqual(getattr(model, "out_dtype", None), torch.float32 if modern and preserve else None)
+                patcher = SimpleNamespace(model=model, load_device="cpu", offload_device="cpu")
+                stage = Stage("text encoder", patcher, build.components[model])
+                for _ in range(2):
+                    self.assertTrue(model.weight.is_meta)
+                    stage.fill()
+                    torch.testing.assert_close(model.weight, weight.to(expected))
+                    stage.evict()
+
     def test_diffusers_vae_projections_survive_reshape(self):
         """Check that attention matrices survive conversion to convolution kernels."""
         with tempfile.TemporaryDirectory() as directory:
@@ -90,6 +116,32 @@ class WeightsTests(unittest.TestCase):
                     manager.select([patcher])
                     manager.select([])
                     self.assertEqual(stage in manager.cached, expected)
+
+    def test_cached_parameter_survives_inference_boundary(self):
+        """Restore a frozen tensor subclass without detaching it again for the next prompt."""
+        class PackedTensor(torch.Tensor):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.sft"
+            save_file({"weight": torch.ones(4, 4)}, path)
+            source = FileWeights.inspect(path).entries["weight"]
+            cpu = torch.device("cpu")
+            model = torch.nn.Linear(4, 4, bias=False)
+            patcher = SimpleNamespace(model=model, load_device=cpu, offload_device=cpu)
+            stage = Stage("diffusion model", patcher, [(model, "weight", True, source)])
+            stage.enable_cache({path: source.version})
+            manager = Staging(Mock(current_loaded_models=[]))
+            with patch.object(manager, "has_room", return_value=True):
+                with torch.inference_mode(False):
+                    cached = torch.nn.Parameter(model.weight.as_subclass(PackedTensor), requires_grad=False)
+                    model.weight = cached
+                    manager.active.append(stage)
+                    manager.release(cache=True)
+                self.assertTrue(model.weight.is_meta)
+                with torch.inference_mode():
+                    manager.select([patcher])
+                    self.assertIs(model.weight, cached)
 
     def test_auto_reuses_cpu_weights_and_drops_them_under_pressure(self):
         """Test CPU weight reuse, memory pressure, cancellation and missing files."""
@@ -157,15 +209,24 @@ class WeightsTests(unittest.TestCase):
                     calls.append(backend)
                     return real_safe_open(filename, framework, device, **({"backend": backend} if backend else {}))
 
-                utils = SimpleNamespace(safetensors=SimpleNamespace(safe_open=safe_open))
-                self.assertTrue(install_pread(utils, False))
-                with utils.safetensors.safe_open(path, "pt") as file:
-                    self.assertTrue(torch.equal(file.get_tensor("weight"), weight))
+                def load_file(ckpt, *, return_metadata=False):
+                    with utils.safetensors.safe_open(ckpt, "pt") as file:
+                        tensor = file.get_tensor("weight")
+                        tensor.untyped_storage()._forge_mmap = True
+                        sd = {"weight": tensor}
+                        return (sd, file.metadata()) if return_metadata else sd
+
+                utils = SimpleNamespace(safetensors=SimpleNamespace(safe_open=safe_open), load_torch_file=load_file)
+                loader = SimpleNamespace(load_torch_file=load_file)
+                self.assertTrue(install_pread(utils, False, loader))
+                mapped = utils.load_torch_file(path)["weight"]
+                self.assertTrue(mapped.untyped_storage()._forge_mmap)
                 token = PREAD.set(True)
                 try:
-                    with utils.safetensors.safe_open(path, "pt") as file:
-                        self.assertEqual(file.metadata(), {"test": "metadata"})
-                        self.assertTrue(torch.equal(file.get_tensor("weight"), weight))
+                    state, metadata = loader.load_torch_file(path, return_metadata=True)
+                    self.assertEqual(metadata, {"test": "metadata"})
+                    self.assertTrue(torch.equal(state["weight"], weight))
+                    self.assertFalse(hasattr(state["weight"].untyped_storage(), "_forge_mmap"))
                 finally:
                     PREAD.reset(token)
                 self.assertEqual(calls, [None, "pread"])

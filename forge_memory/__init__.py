@@ -13,7 +13,7 @@ SAFETENSORS_SUFFIXES = (".safetensors", ".sft")
 PREAD = ContextVar("forge_memory_pread", default=False)
 
 
-def install_pread(utils, explicit):
+def install_pread(utils, explicit, loader):
     """Install the pread override if Safetensors exposes backend selection."""
     safetensors = getattr(utils, "safetensors", None)
     safe_open = getattr(safetensors, "safe_open", None)
@@ -24,16 +24,39 @@ def install_pread(utils, explicit):
     if not supported:
         return False
 
+    def use_pread(filename):
+        return (explicit or PREAD.get()) and os.fsdecode(filename).lower().endswith(SAFETENSORS_SUFFIXES)
+
     @wraps(safe_open)
     def open_weights(filename, *args, **kwargs):
         """Select pread for Safetensors reads requested by the flag or load policy."""
-        if (explicit or PREAD.get()) and os.fsdecode(filename).lower().endswith(SAFETENSORS_SUFFIXES):
+        if use_pread(filename):
             kwargs["backend"] = "pread"
         return safe_open(filename, *args, **kwargs)
 
     # Keep Forge's validation, error translation, device handling and metadata path.
     utils.safetensors = SimpleNamespace(**vars(safetensors))
     utils.safetensors.safe_open = open_weights
+
+    original = utils.load_torch_file
+
+    @wraps(original)
+    def load_file(ckpt, **kwargs):
+        result = original(ckpt, **kwargs)
+        if use_pread(ckpt):
+            # Forge marks every CPU Safetensors read as mmap. Keeping a backup
+            # of a pread buffer during GPU offload would retain real CPU RAM.
+            weights = result[0] if kwargs.get("return_metadata") else result
+            for tensor in weights.values():
+                if tensor.is_cpu:
+                    storage = tensor.untyped_storage()
+                    if getattr(storage, "_forge_mmap", False):
+                        del storage._forge_mmap
+        return result
+
+    utils.load_torch_file = load_file
+    if loader.load_torch_file is original:
+        loader.load_torch_file = load_file
     return True
 
 
@@ -64,7 +87,7 @@ def install():
         if explicit:
             LOG.info("Using Forge's native Safetensors pread option.")
     elif not args.disable_mmap and (explicit or mode == "auto") and supports(root, "Safetensors pread", PREAD_HOOKS):
-        can_pread = install_pread(utils, explicit)
+        can_pread = install_pread(utils, explicit, loader)
     if explicit and not (native_pread or can_pread):
         LOG.warning("--safetensors-pread is unavailable. Using Forge's default Safetensors backend.")
         explicit = False

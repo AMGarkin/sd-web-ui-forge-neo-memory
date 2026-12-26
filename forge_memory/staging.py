@@ -275,7 +275,11 @@ class Slot:
     def put(self, tensor):
         """Replace the module buffer or install the tensor as a frozen parameter."""
         if self.parameter:
-            self.module._parameters[self.name] = torch.nn.Parameter(tensor, requires_grad=False)
+            # Reuse frozen parameters as-is. Rewrapping a cached QuantizedTensor
+            # calls detach across inference modes and can fail on its version counter.
+            if not isinstance(tensor, torch.nn.Parameter) or tensor.requires_grad:
+                tensor = torch.nn.Parameter(tensor, requires_grad=False)
+            self.module._parameters[self.name] = tensor
         else:
             self.module._buffers[self.name] = tensor
 
@@ -401,7 +405,7 @@ class Build:
         self.defer = False
 
     @torch.inference_mode(False)
-    def register(self, model, state_dict, ignore_errors, ignore_start, log_name):
+    def register(self, model, state_dict, ignore_errors, ignore_start, log_name, *, preserve_embedding_dtype=True):
         """Assign a component's state dict and record the sources of deferred slots.
 
         Reject transformed placeholders whose original bytes cannot be replayed.
@@ -436,7 +440,15 @@ class Build:
                     source = getattr(value, "_forge_memory_weight", None)
                     if value.is_meta and (source is None or value._version):
                         raise UnsupportedStage(f"a loader transform changed the original tensor layout for {name}")
-                    assignments[name] = value.to(target.dtype)
+                    dtype = target.dtype
+                    # Match Forge's embedding policy without materializing deferred weights.
+                    if (key == "weight" and isinstance(module, ForgeOperations.Embedding)
+                            and module.parameters_manual_cast and hasattr(module, "out_dtype")
+                            and value.shape == target.shape):
+                        output = module.out_dtype or target.dtype
+                        dtype = value.dtype if preserve_embedding_dtype and value.dtype in (torch.float16, torch.bfloat16) else output
+                        module.out_dtype = output if dtype != output else None
+                    assignments[name] = value.to(dtype)
                     if source is not None:
                         records.append((module, key, parameter, source))
 
@@ -852,12 +864,12 @@ def install(root, loader, args, enable_disk, enable_prefetch=False):
         return (tensors, data.metadata) if return_metadata else tensors
 
     @wraps(real_assign)
-    def assign(model, state_dict, ignore_errors=(), log_name=None, ignore_start=None):
+    def assign(model, state_dict, ignore_errors=(), log_name=None, ignore_start=None, **options):
         """Record deferred assignments during component construction."""
         build = BUILD.get()
         if build is not None and build.defer:
-            return build.register(model, state_dict, ignore_errors, ignore_start, log_name)
-        return real_assign(model, state_dict, ignore_errors, log_name, ignore_start)
+            return build.register(model, state_dict, ignore_errors, ignore_start, log_name, **options)
+        return real_assign(model, state_dict, ignore_errors, log_name, ignore_start, **options)
 
     @wraps(real_ops)
     def operations(**kwargs):
