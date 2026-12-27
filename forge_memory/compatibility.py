@@ -58,7 +58,7 @@ def supports(root, feature, hooks):
     return True
 
 
-# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4 and 1619d0db.
+# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4, 1619d0db and 9d428d48.
 PREAD_HOOKS = (
     (
         "backend/utils.py",
@@ -130,6 +130,7 @@ STAGING_HOOKS = (
         "process_images StableDiffusionProcessing.cached_params",
         "952b958c2f4eeb3531849fd6e4f85d702401094f98996943dff320e9fb1431bc",
         "b7a9e281266d486494fee08c8867b91d4681206a882b3171abf86de20921518e",  # 1619d0db
+        "b1050e6164a797889e9bd2d6a8baea4cb32e369e92c4afd650a1c4c57fb15396",  # 9d428d48
     ),
     (
         "modules/sd_models.py",

@@ -6,7 +6,7 @@ The extension targets the public Forge Neo `neo` branch. It checks the Python de
 
 With [Forge Neo revision `16c5cef4`](https://github.com/Haoming02/sd-webui-forge-classic/commit/16c5cef4914049874cd9781d1606ecc5b44047da), staged loading follows Forge's embedding storage and output precision settings. The extension clears Forge's mmap marker on CPU buffers read with pread so that low-VRAM offloading can release those buffers.
 
-The compatibility checks also cover the updated processing overrides in [Forge Neo revision `1619d0db`](https://github.com/Haoming02/sd-webui-forge-classic/commit/1619d0dbe0285df488db947b7f9f00345a9396e4).
+The compatibility checks also cover the updated processing overrides in [Forge Neo revision `1619d0db`](https://github.com/Haoming02/sd-webui-forge-classic/commit/1619d0dbe0285df488db947b7f9f00345a9396e4) and the Hires fix model reload condition in [revision `9d428d48`](https://github.com/Haoming02/sd-webui-forge-classic/commit/9d428d4810a94ed57f4ddedc1b6d81926cf839d2).
 
 ### Startup diagnostics
 
