@@ -55,7 +55,11 @@ def _read_only_guard(node):
 
 
 PROCESSING = "process_images StableDiffusionProcessing.cached_params"
+RELOAD = "forge_model_reload"
+UNLOAD = "SdModelData unload_model_weights"
 _UPSCALE = _syntax(ast.parse("getattr(p, 'txt2img_upscale', False)", mode="eval").body)
+_CLEANUP = _syntax(ast.parse("gc.collect()\nmemory_management.soft_empty_cache()").body)
+_TIMER_RECORD = _syntax(ast.parse("timer.record", mode="eval").body)
 
 
 class _Structure(ast.NodeTransformer):
@@ -87,6 +91,36 @@ class _Structure(ast.NodeTransformer):
         return node
 
 
+class _ModelStructure(_Structure):
+    """Keep cleanup in its reviewed block, after model release and state resets."""
+
+    @staticmethod
+    def _cleanup(body):
+        # Match complete statements, including the absence of arguments. Use
+        # the original cache-first order for comparison with older revisions.
+        if _syntax(body[-2:]) == _CLEANUP:
+            body[-2:] = reversed(body[-2:])
+
+    def visit_FunctionDef(self, node):
+        node = super().visit_FunctionDef(node)
+        if node.name == "unload_model_weights":
+            self._cleanup(node.body)
+        elif node.name == RELOAD:
+            for statement in node.body:
+                if isinstance(statement, ast.If):
+                    self._cleanup(statement.body)
+        return node
+
+    def visit_Expr(self, node):
+        call = node.value
+        if (isinstance(call, ast.Call) and _syntax(call.func) == _TIMER_RECORD
+                and len(call.args) == 1 and not call.keywords
+                and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
+            # Keep the timing boundary, ignore only its literal display label.
+            call.args[0].value = ""
+        return super().visit_Expr(node)
+
+
 class _ProcessingStructure(_Structure):
     def visit_If(self, node):
         # A stricter skip condition can only route more Hires requests through
@@ -113,7 +147,12 @@ def _fingerprint(tree, names, *, structural=False):
     """Hash the normalized definitions in the order given by the space-separated names."""
     nodes = [_definition(tree, name) for name in names.split()]
     if structural:
-        visitor = _ProcessingStructure() if names == PROCESSING else _Structure()
+        if names in (RELOAD, UNLOAD):
+            visitor = _ModelStructure()
+        elif names == PROCESSING:
+            visitor = _ProcessingStructure()
+        else:
+            visitor = _Structure()
         nodes = [visitor.visit(deepcopy(node)) for node in nodes]
     definitions = tuple(_syntax(node) for node in nodes)
     return sha256(repr(definitions).encode("utf-8")).hexdigest()
@@ -183,9 +222,10 @@ POLICY_HOOKS = (
     ),
     (
         "modules/sd_models.py",
-        "forge_model_reload",
+        RELOAD,
         "96833ace023a7ef2bb86a7fc9353c48eb4de0d6cc408f827f3253ecbf61fdee6",
         "af02f5d1716d73a447f8a3b17bc93be4d05c2c63ee079884887a0d5d93fcfcb6",  # ba4a6d03
+        "structure:29cd98efdc5331a7dfd729057240b470341c66f65738b62223c5dd1e2267112f",  # both cleanup orders
     ),
 )
 
@@ -252,7 +292,7 @@ STAGING_HOOKS = (
     ),
     (
         "modules/sd_models.py",
-        "SdModelData unload_model_weights",
+        UNLOAD,
         "96c0ab46aca1d35cfb828b29ba4600d5aa9a57eb2c2ea7fd7b508199f80b4fc4",
         "8fc68ab3760fca5e60847bc7f467b8ebbb5dcf3d355859f58f75c1ece43c9ccd",  # ba4a6d03
     ),

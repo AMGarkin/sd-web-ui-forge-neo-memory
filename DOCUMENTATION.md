@@ -8,13 +8,13 @@ If a definition has changed, a second check compares its structure with reviewed
 
 For image processing, the check also accepts additional option checks that narrow when Hires fix skips a reload, and extra settings appended to the prompt cache key. Both reload branches, the original cache fields, the order of calls and the cleanup code must still match. The reload and image processing helpers must accept a single positional request.
 
-Other changes, including changes to weight transfers or release order, still require review. The console identifies the affected feature and hook. If disk streaming fails its check, staging remains available. If staging fails, Forge can still use its standard loader. A structural match cannot guarantee runtime compatibility.
+During model reload and unload, the structural check accepts either order of `gc.collect()` and `memory_management.soft_empty_cache()`. Both calls must remain together at the end of the same cleanup block, without arguments, after Forge releases the model and resets its state. This covers [Forge Neo revision `ba4a6d03`](https://github.com/Haoming02/sd-webui-forge-classic/commit/ba4a6d033fd2671479e6b414fffd4cd94a33470c). Literal labels in `timer.record(...)` may change while the timing calls stay in place.
+
+Other changes, including changes to weight transfers or model release order, still require review. The console identifies the affected feature and hook. If disk streaming fails its check, staging remains available. If staging fails, Forge can still use its standard loader. A structural match cannot guarantee runtime compatibility.
 
 With [Forge Neo revision `16c5cef4`](https://github.com/Haoming02/sd-webui-forge-classic/commit/16c5cef4914049874cd9781d1606ecc5b44047da), staged loading follows Forge's embedding storage and output precision settings. The extension clears Forge's mmap marker on CPU buffers read with pread so that low-VRAM offloading can release those buffers.
 
 The compatibility checks also cover the updated processing overrides in [Forge Neo revision `1619d0db`](https://github.com/Haoming02/sd-webui-forge-classic/commit/1619d0dbe0285df488db947b7f9f00345a9396e4) and the Hires fix model reload condition in [revision `9d428d48`](https://github.com/Haoming02/sd-webui-forge-classic/commit/9d428d4810a94ed57f4ddedc1b6d81926cf839d2).
-
-Compatibility checks accept both cleanup orders for model reload and unload. [Forge Neo revision `ba4a6d03`](https://github.com/Haoming02/sd-webui-forge-classic/commit/ba4a6d033fd2671479e6b414fffd4cd94a33470c) runs garbage collection before clearing the device cache.
 
 ### Startup diagnostics
 
