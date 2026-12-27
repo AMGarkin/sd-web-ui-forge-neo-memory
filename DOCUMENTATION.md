@@ -2,7 +2,13 @@
 
 ## Compatibility
 
-The extension targets the public Forge Neo `neo` branch. It checks the Python definitions it depends on at startup. Updates elsewhere in those files, formatting changes, comments, and docstring edits leave the hooks available. If a checked definition changes, the console identifies the affected feature and hook. A change to a disk streaming hook falls back to staging. A change to a required staging hook leaves Forge's standard loader available. Updates to private Forge internals used by the extension may still require an extension update.
+The extension targets the public Forge Neo `neo` branch. At startup it compares the Python definitions it uses with reviewed versions. Formatting, comments, docstrings and edits outside those definitions do not affect the comparison.
+
+If a definition has changed, a second check compares its structure with reviewed code. A warning that says `Structural checks passed for this group` means the change passed this check. The extension accepts routine parameter and return annotation edits, simple logging changes, and wording changes in formatted log messages. It still checks expressions inside those messages because Forge sometimes changes model metadata there.
+
+For image processing, the check also accepts additional option checks that narrow when Hires fix skips a reload, and extra settings appended to the prompt cache key. Both reload branches, the original cache fields, the order of calls and the cleanup code must still match. The reload and image processing helpers must accept a single positional request.
+
+Other changes, including changes to weight transfers or release order, still require review. The console identifies the affected feature and hook. If disk streaming fails its check, staging remains available. If staging fails, Forge can still use its standard loader. A structural match cannot guarantee runtime compatibility.
 
 With [Forge Neo revision `16c5cef4`](https://github.com/Haoming02/sd-webui-forge-classic/commit/16c5cef4914049874cd9781d1606ecc5b44047da), staged loading follows Forge's embedding storage and output precision settings. The extension clears Forge's mmap marker on CPU buffers read with pread so that low-VRAM offloading can release those buffers.
 
@@ -18,7 +24,7 @@ Encoder sharing has a separate check for `setup_conds`. If it fails, Forge handl
 
 Run `python -m forge_memory.check_compatibility <forge-root>` from the extension directory with Python 3.13. The checker reads the source without importing Forge, reports all incompatible groups and exits with a nonzero status on failure. It checks each group independently, even when a prerequisite fails. It does not validate GPU behavior, installed packages or third-party modifications at runtime.
 
-The **Forge Neo compatibility** GitHub Actions workflow checks the upstream `neo` branch on pushes, pull requests, manual runs and daily at 05:23 UTC. The log includes the upstream commit. A failed check calls for reviewing the changed definitions before accepting new fingerprints.
+The **Forge Neo compatibility** GitHub Actions workflow checks the upstream `neo` branch on pushes, pull requests, manual runs and daily at 05:23 UTC. The log includes the upstream commit. A failed check calls for reviewing the changed definitions before accepting new fingerprints. The `structure:` entries in `forge_memory/compatibility.py` come from `_fingerprint(tree, names, structural=True)` on reviewed revisions. A single fingerprint can cover several revisions.
 
 ### Forge and Safetensors support
 
