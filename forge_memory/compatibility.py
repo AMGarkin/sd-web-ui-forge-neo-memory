@@ -161,7 +161,7 @@ def supports(root, feature, hooks):
     return True
 
 
-# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4, 1619d0db and 9d428d48.
+# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4, 1619d0db, 9d428d48 and ba4a6d03.
 PREAD_HOOKS = (
     (
         "backend/utils.py",
@@ -185,6 +185,7 @@ POLICY_HOOKS = (
         "modules/sd_models.py",
         "forge_model_reload",
         "96833ace023a7ef2bb86a7fc9353c48eb4de0d6cc408f827f3253ecbf61fdee6",
+        "af02f5d1716d73a447f8a3b17bc93be4d05c2c63ee079884887a0d5d93fcfcb6",  # ba4a6d03
     ),
 )
 
@@ -253,6 +254,7 @@ STAGING_HOOKS = (
         "modules/sd_models.py",
         "SdModelData unload_model_weights",
         "96c0ab46aca1d35cfb828b29ba4600d5aa9a57eb2c2ea7fd7b508199f80b4fc4",
+        "8fc68ab3760fca5e60847bc7f467b8ebbb5dcf3d355859f58f75c1ece43c9ccd",  # ba4a6d03
     ),
     (
         "modules/sd_samplers_common.py",

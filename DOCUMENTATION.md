@@ -14,6 +14,8 @@ With [Forge Neo revision `16c5cef4`](https://github.com/Haoming02/sd-webui-forge
 
 The compatibility checks also cover the updated processing overrides in [Forge Neo revision `1619d0db`](https://github.com/Haoming02/sd-webui-forge-classic/commit/1619d0dbe0285df488db947b7f9f00345a9396e4) and the Hires fix model reload condition in [revision `9d428d48`](https://github.com/Haoming02/sd-webui-forge-classic/commit/9d428d4810a94ed57f4ddedc1b6d81926cf839d2).
 
+Compatibility checks accept both cleanup orders for model reload and unload. [Forge Neo revision `ba4a6d03`](https://github.com/Haoming02/sd-webui-forge-classic/commit/ba4a6d033fd2671479e6b414fffd4cd94a33470c) runs garbage collection before clearing the device cache.
+
 ### Startup diagnostics
 
 The startup log lists the selected mode and the availability of the memory policy, Safetensors pread, staging, disk streaming, RAM cache, encoder sharing and CUDA prefetch. **Available** means the feature passed its startup checks. Actual use depends on the checkpoint, memory budget and request. **Off** covers incompatible hooks and disabled options. Look for an earlier warning naming the changed file and definitions. Mode `off` skips installation and diagnostics.
