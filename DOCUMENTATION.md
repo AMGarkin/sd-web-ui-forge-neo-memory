@@ -6,7 +6,9 @@ The extension targets the public Forge Neo `neo` branch. At startup it compares 
 
 If a definition has changed, a second check compares its structure with reviewed code. A warning that says `Structural checks passed for this group` means the change passed this check. The extension accepts routine parameter and return annotation edits, simple logging changes, and wording changes in formatted log messages. It still checks expressions inside those messages because Forge sometimes changes model metadata there.
 
-For image processing, the check also accepts additional option checks that narrow when Hires fix skips a reload, and extra settings appended to the prompt cache key. Both reload branches, the original cache fields, the order of calls and the cleanup code must still match. The reload and image processing helpers must accept a single positional request.
+For image processing, the check also accepts additional option checks that narrow when Hires fix skips a reload, and extra settings appended to the prompt cache key. Both reload branches, the original cache fields, the order of calls and the cleanup code must still match.
+
+[Forge Neo revision `137a0bb8`](https://github.com/Haoming02/sd-webui-forge-classic/commit/137a0bb8219515a187ccfdf4cdc807eaca16c832) introduced batched conditioning. The extension forwards the conditioning group unchanged and preserves Forge's cache key adjustment during batch preparation. The compatibility check verifies that `process_images_inner` accepts both the request and the group on this revision and a single request on earlier revisions.
 
 During model reload and unload, the structural check accepts either order of `gc.collect()` and `memory_management.soft_empty_cache()`. Both calls must remain together at the end of the same cleanup block, without arguments, after Forge releases the model and resets its state. This covers [Forge Neo revision `ba4a6d03`](https://github.com/Haoming02/sd-webui-forge-classic/commit/ba4a6d033fd2671479e6b414fffd4cd94a33470c). Literal labels in `timer.record(...)` may change while the timing calls stay in place.
 

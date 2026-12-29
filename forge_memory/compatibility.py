@@ -158,13 +158,13 @@ def _fingerprint(tree, names, *, structural=False):
     return sha256(repr(definitions).encode("utf-8")).hexdigest()
 
 
-def _accepts_request(node):
-    """Forge calls these synchronous helpers with a single positional request."""
+def _accepts_request(node, positional_count=1):
+    """Check that the synchronous helper accepts Forge's positional arguments."""
     if not isinstance(node, ast.FunctionDef):
         return False
     args = node.args
     positional = len(args.posonlyargs) + len(args.args)
-    return positional >= 1 and positional - len(args.defaults) <= 1 and None not in args.kw_defaults
+    return positional >= positional_count and positional - len(args.defaults) <= positional_count and None not in args.kw_defaults
 
 
 def supports(root, feature, hooks):
@@ -178,13 +178,19 @@ def supports(root, feature, hooks):
                 trees[path] = ast.parse((root / path).read_text(encoding="utf-8-sig"))
             tree = trees[path]
             if names == PROCESSING:
-                for helper in ("manage_model_and_prompt_cache", "process_images_inner"):
+                # The reviewed batched caller passes the group even when it is None.
+                caller = _definition(tree, "process_images")
+                batched = isinstance(caller, ast.FunctionDef) and any(
+                    arg.arg == "conditioning_group" for arg in caller.args.kwonlyargs
+                )
+                for helper, count in (("manage_model_and_prompt_cache", 1), ("process_images_inner", 2 if batched else 1)):
                     try:
-                        valid = _accepts_request(_definition(tree, helper))
+                        valid = _accepts_request(_definition(tree, helper), count)
                     except LookupError:
                         valid = False
                     if not valid:
-                        LOG.warning("%s is unavailable: expected %s(request) in %s.", feature, helper, path)
+                        LOG.warning("%s is unavailable: expected %s to accept %d positional arguments in %s.",
+                                    feature, helper, count, path)
                         return False
             if _fingerprint(tree, names) in accepted:
                 continue
@@ -200,7 +206,7 @@ def supports(root, feature, hooks):
     return True
 
 
-# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4, 1619d0db, 9d428d48 and ba4a6d03.
+# Reviewed against upstream 22505e9, 223b937, 69db0b8, 16c5cef4, 1619d0db, 9d428d48, ba4a6d03 and 137a0bb8.
 PREAD_HOOKS = (
     (
         "backend/utils.py",
@@ -288,6 +294,8 @@ STAGING_HOOKS = (
         "b7a9e281266d486494fee08c8867b91d4681206a882b3171abf86de20921518e",  # 1619d0db
         "b1050e6164a797889e9bd2d6a8baea4cb32e369e92c4afd650a1c4c57fb15396",  # 9d428d48
         "structure:dfcd1c4aec25bcee22a3ecb191ee7c556c5d4666b0386718d4602805f73ce15c",  # 9d428d48
+        "b4bd6ba393da4c7d37f99841c9736aa8bac639c11c5f3fb8b969441ad3904732",  # 137a0bb8
+        "structure:1e3c8a7e2c8b3ec78c1879f710534b8255457a027a897518b757923513f563a5",  # 137a0bb8
         "structure:a56757c27adeb071711907887c4a398aece5e35a8d5c92c20e416e98973ce48f",  # 16c5cef4
     ),
     (
@@ -311,6 +319,8 @@ CONDITIONING_HOOKS = (
         "StableDiffusionProcessing.setup_conds",
         "e92580a0696c456a2d4f0ca82d70e562bfe95c15b88cb9d5f1b0eaaa3437209b",
         "structure:e6e0226d9ce8a69e086462cf9a0ecd0663d65ea28f1394a76dd696088e970181",  # 9d428d48
+        "d8fa6c510aaa87d7e9fd8f4a7548f664bb3f96c9dbf4ba4571c63df94ad242b0",  # 137a0bb8
+        "structure:ee8c358330e64118b619cc16ee047960eaf167dfce244a4de1bed212d2b6bedb",  # 137a0bb8
     ),
 )
 
